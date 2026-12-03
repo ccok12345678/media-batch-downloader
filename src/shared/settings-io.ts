@@ -101,6 +101,10 @@ export function parseSettingsBundle(jsonText: string): {
         typeof rawSettings.scanPreferences?.includeSvg === 'boolean'
           ? rawSettings.scanPreferences.includeSvg
           : DEFAULT_USER_SETTINGS.scanPreferences.includeSvg,
+      includeIframes:
+        typeof rawSettings.scanPreferences?.includeIframes === 'boolean'
+          ? rawSettings.scanPreferences.includeIframes
+          : DEFAULT_USER_SETTINGS.scanPreferences.includeIframes,
       defaultMinSize:
         typeof rawSettings.scanPreferences?.defaultMinSize === 'number' &&
         rawSettings.scanPreferences.defaultMinSize >= 0

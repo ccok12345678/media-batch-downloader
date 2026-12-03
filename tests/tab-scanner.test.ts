@@ -1,5 +1,31 @@
-import { describe, expect, it } from 'vitest';
-import { mergeExtractedMedia } from '@/background/tab-scanner';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  invalidateTabScanState,
+  listScannableTabs,
+  mergeExtractedMedia,
+  scanTabs,
+} from '@/background/tab-scanner';
+
+function createMemoryStorage() {
+  const store = new Map<string, unknown>();
+  return {
+    store,
+    get: vi.fn(async (key?: string | string[] | null) => {
+      if (typeof key === 'string') {
+        return key in Object.fromEntries(store) ? { [key]: store.get(key) } : {};
+      }
+      return Object.fromEntries(store);
+    }),
+    set: vi.fn(async (obj: Record<string, unknown>) => {
+      for (const [k, v] of Object.entries(obj)) {
+        store.set(k, structuredClone(v));
+      }
+    }),
+    remove: vi.fn(async (key: string) => {
+      store.delete(key);
+    }),
+  };
+}
 
 describe('tab-scanner cross-tab deduplication', () => {
   it('merges identical normalized URLs across tabs while preserving all sourceTabIds and best dimensions', () => {
@@ -21,6 +47,7 @@ describe('tab-scanner cross-tab deduplication', () => {
             type: 'image',
             width: 1024,
             height: 768,
+            normalized: true,
           },
         ],
       },
@@ -32,10 +59,12 @@ describe('tab-scanner cross-tab deduplication', () => {
             type: 'image',
             width: 1920,
             height: 1080,
+            normalized: true,
           },
           {
             url: 'https://cdn.example.com/only-b.mp4',
             type: 'video',
+            normalized: true,
           },
         ],
       },
@@ -46,5 +75,273 @@ describe('tab-scanner cross-tab deduplication', () => {
     expect(shared?.sourceTabIds).toEqual([101, 102]);
     expect(shared?.width).toBe(1920);
     expect(shared?.height).toBe(1080);
+  });
+});
+
+describe('tab-scanner multi-tab performance optimizations', () => {
+  let syncStorage: ReturnType<typeof createMemoryStorage>;
+  let localStorageMock: ReturnType<typeof createMemoryStorage>;
+  let sessionStorageMock: ReturnType<typeof createMemoryStorage>;
+  let queryMock: ReturnType<typeof vi.fn>;
+  let executeScriptMock: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    syncStorage = createMemoryStorage();
+    localStorageMock = createMemoryStorage();
+    sessionStorageMock = createMemoryStorage();
+    queryMock = vi.fn();
+    executeScriptMock = vi.fn();
+
+    vi.stubGlobal('chrome', {
+      storage: {
+        sync: syncStorage,
+        local: localStorageMock,
+        session: sessionStorageMock,
+      },
+      tabs: {
+        query: queryMock,
+      },
+      scripting: {
+        executeScript: executeScriptMock,
+      },
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('skips discarded (sleeping) tabs in listScannableTabs and scanTabs', async () => {
+    const mockTabs = [
+      { id: 1, windowId: 1, title: 'Active', url: 'https://a.example.com', active: true, discarded: false },
+      { id: 2, windowId: 1, title: 'Sleeping', url: 'https://b.example.com', active: false, discarded: true },
+    ] as chrome.tabs.Tab[];
+    queryMock.mockResolvedValue(mockTabs);
+    executeScriptMock.mockResolvedValue([
+      {
+        result: [{ url: 'https://a.example.com/1.jpg', type: 'image', normalized: true }],
+      },
+    ]);
+
+    const listed = await listScannableTabs(false);
+    expect(listed[0].scannable).toBe(true);
+    expect(listed[1].scannable).toBe(false);
+    expect(listed[1].discarded).toBe(true);
+
+    const scanResult = await scanTabs({ tabIds: [1, 2] });
+    expect(scanResult.scannedTabIds).toEqual([1]);
+    expect(scanResult.skippedTabs).toHaveLength(1);
+    expect(scanResult.skippedTabs[0].tabId).toBe(2);
+    expect(scanResult.skippedTabs[0].reason).toContain('休眠');
+    // Only 1 single executeScript call for the non-discarded tab (injectImmediately + allFrames: false)
+    expect(executeScriptMock).toHaveBeenCalledTimes(1);
+    expect(executeScriptMock.mock.calls[0][0].target).toEqual({ tabId: 1, allFrames: false });
+    expect(executeScriptMock.mock.calls[0][0].injectImmediately).toBe(true);
+  });
+
+  it('enforces concurrency pool limit and streams per-tab results incrementally', async () => {
+    const mockTabs = Array.from({ length: 5 }, (_, i) => ({
+      id: i + 1,
+      windowId: 1,
+      title: `Tab ${i + 1}`,
+      url: `https://site${i + 1}.example.com`,
+      active: i === 0,
+      discarded: false,
+    })) as chrome.tabs.Tab[];
+    queryMock.mockResolvedValue(mockTabs);
+
+    let inFlight = 0;
+    let peakInFlight = 0;
+    executeScriptMock.mockImplementation(async (req: { target: { tabId: number } }) => {
+      inFlight++;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 15));
+      inFlight--;
+      return [
+        {
+          result: [
+            {
+              url: `https://cdn.example.com/tab-${req.target.tabId}.jpg`,
+              type: 'image',
+              normalized: true,
+            },
+          ],
+        },
+      ];
+    });
+
+    const streamedCompletions: number[] = [];
+    const onStart = vi.fn();
+
+    const result = await scanTabs({
+      tabIds: [1, 2, 3, 4, 5],
+      concurrency: 2,
+      onStart,
+      onTabResult: ({ completedTabs }) => {
+        streamedCompletions.push(completedTabs);
+      },
+    });
+
+    expect(onStart).toHaveBeenCalledWith({ totalTabs: 5, skippedTabs: [] });
+    expect(peakInFlight).toBeLessThanOrEqual(2);
+    expect(streamedCompletions).toEqual([1, 2, 3, 4, 5]);
+    expect(result.items).toHaveLength(5);
+    expect(result.scannedTabIds).toHaveLength(5);
+  });
+
+  it('times out stalled tabs without blocking healthy tabs', async () => {
+    const mockTabs = [
+      { id: 1, windowId: 1, title: 'Fast', url: 'https://fast.example.com', active: true, discarded: false },
+      { id: 2, windowId: 1, title: 'Hung', url: 'https://hung.example.com', active: false, discarded: false },
+    ] as chrome.tabs.Tab[];
+    queryMock.mockResolvedValue(mockTabs);
+
+    executeScriptMock.mockImplementation((req: { target: { tabId: number } }) => {
+      if (req.target.tabId === 2) {
+        return new Promise(() => {
+          // Never resolves
+        });
+      }
+      return Promise.resolve([
+        { result: [{ url: 'https://fast.example.com/ok.png', type: 'image', normalized: true }] },
+      ]);
+    });
+
+    const skippedEvents: number[] = [];
+    const result = await scanTabs({
+      tabIds: [1, 2],
+      timeoutMs: 30,
+      retryOnTimeout: false,
+      onTabSkipped: ({ skipped }) => skippedEvents.push(skipped.tabId),
+    });
+
+    expect(result.scannedTabIds).toEqual([1]);
+    expect(result.items).toHaveLength(1);
+    expect(result.skippedTabs).toHaveLength(1);
+    expect(result.skippedTabs[0].tabId).toBe(2);
+    expect(result.skippedTabs[0].reason).toContain('逾時');
+    expect(result.skippedTabs[0].retryable).toBe(true);
+    expect(skippedEvents).toEqual([2]);
+  });
+
+  it('automatically retries timed-out tab with lightweight scan and caps per-domain concurrency', async () => {
+    const mockTabs = Array.from({ length: 6 }, (_, i) => ({
+      id: i + 1,
+      windowId: 1,
+      title: `Photo ${i + 1}`,
+      url: `https://imx.to/i/photo_${i + 1}.jpg`,
+      active: i === 0,
+      discarded: false,
+      status: 'complete',
+    })) as chrome.tabs.Tab[];
+    queryMock.mockResolvedValue(mockTabs);
+
+    let inFlight = 0;
+    let peakSameDomainInFlight = 0;
+    let tab3Attempts = 0;
+
+    executeScriptMock.mockImplementation(
+      async (req: { target: { tabId: number }; files?: string[] }) => {
+        if (!req.files) {
+          // One-shot options setter during lightweight retry
+          return [{ result: undefined }];
+        }
+        inFlight++;
+        peakSameDomainInFlight = Math.max(peakSameDomainInFlight, inFlight);
+
+        if (req.target.tabId === 3) {
+          tab3Attempts++;
+          if (tab3Attempts === 1) {
+            // Simulate first attempt hanging past timeout
+            inFlight--;
+            return new Promise(() => {});
+          }
+        }
+
+        await new Promise((r) => setTimeout(r, 12));
+        inFlight--;
+        return [
+          {
+            result: [
+              {
+                url: `https://imx.to/u/i/photo_${req.target.tabId}.jpg`,
+                type: 'image',
+                normalized: true,
+              },
+            ],
+          },
+        ];
+      }
+    );
+
+    const result = await scanTabs({
+      tabIds: [1, 2, 3, 4, 5, 6],
+      concurrency: 6,
+      perDomainConcurrency: 2,
+      timeoutMs: 40,
+      retryOnTimeout: true,
+    });
+
+    // Per-domain concurrency cap kept <= 2 even though overall concurrency is 6
+    expect(peakSameDomainInFlight).toBeLessThanOrEqual(2);
+    // Tab 3 recovered automatically on lightweight retry!
+    expect(tab3Attempts).toBe(2);
+    expect(result.skippedTabs).toHaveLength(0);
+    expect(result.scannedTabIds).toHaveLength(6);
+    expect(result.items).toHaveLength(6);
+  });
+
+  it('caches untouched background tabs, reuses injected extractor on forceRefresh, and invalidates on update', async () => {
+    const mockTabs = [
+      { id: 1, windowId: 1, title: 'Active', url: 'https://a.example.com', active: true, discarded: false },
+      { id: 2, windowId: 1, title: 'Background', url: 'https://b.example.com', active: false, discarded: false },
+    ] as chrome.tabs.Tab[];
+    queryMock.mockResolvedValue(mockTabs);
+
+    executeScriptMock.mockImplementation(async (req: { target: { tabId: number }; files?: string[]; func?: unknown }) => {
+      return [
+        {
+          result: [
+            {
+              url: `https://cdn.example.com/t${req.target.tabId}.jpg`,
+              type: 'image',
+              normalized: true,
+            },
+          ],
+        },
+      ];
+    });
+
+    // First scan: both tabs injected via 1 file call each
+    const first = await scanTabs({ tabIds: [1, 2] });
+    expect(first.cachedHits).toBe(0);
+    expect(executeScriptMock).toHaveBeenCalledTimes(2);
+    expect(executeScriptMock.mock.calls[0][0].files).toEqual(['content/media-extractor.js']);
+
+    // Wait one microtask for async session cache persistence
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Second scan (normal): background tab (2) hits cache, active tab (1) scans fresh via reused func
+    executeScriptMock.mockClear();
+    const second = await scanTabs({ tabIds: [1, 2] });
+    expect(second.cachedHits).toBe(1);
+    expect(executeScriptMock).toHaveBeenCalledTimes(1);
+    expect(executeScriptMock.mock.calls[0][0].target.tabId).toBe(1);
+    expect(typeof executeScriptMock.mock.calls[0][0].func).toBe('function');
+
+    // Third scan with forceRefresh: both tabs scan fresh using reused func (no file re-injection)
+    executeScriptMock.mockClear();
+    const third = await scanTabs({ tabIds: [1, 2], forceRefresh: true });
+    expect(third.cachedHits).toBe(0);
+    expect(executeScriptMock).toHaveBeenCalledTimes(2);
+    expect(executeScriptMock.mock.calls.every((c) => typeof c[0].func === 'function')).toBe(true);
+
+    // Invalidate tab 2 -> next scan re-injects file for tab 2
+    await invalidateTabScanState(2);
+    executeScriptMock.mockClear();
+    await scanTabs({ tabIds: [2] });
+    expect(executeScriptMock).toHaveBeenCalledTimes(1);
+    expect(executeScriptMock.mock.calls[0][0].files).toEqual(['content/media-extractor.js']);
   });
 });

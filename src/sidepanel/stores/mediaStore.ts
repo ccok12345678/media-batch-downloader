@@ -1,17 +1,21 @@
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
-import type {
-  BatchDownloadItemInput,
-  DownloadLocationConfig,
-  ExtensionMessage,
-  FilterConfig,
-  FilterPreset,
-  MediaItem,
-  MediaType,
-  MessageResponse,
-  RenameConfig,
-  ScannableTab,
-  ScanTabsResult,
+import {
+  SCAN_PORT_NAME,
+  type BatchDownloadItemInput,
+  type DownloadLocationConfig,
+  type ExtensionMessage,
+  type FilterConfig,
+  type FilterPreset,
+  type MediaItem,
+  type MediaType,
+  type MessageResponse,
+  type RenameConfig,
+  type ScannableTab,
+  type ScanStreamEvent,
+  type ScanStreamRequest,
+  type ScanTabsResult,
+  type SkippedTabInfo,
 } from '@/shared/types';
 import {
   computeDomainCounts,
@@ -57,10 +61,19 @@ export const useMediaStore = defineStore('media', () => {
   const selectedTabIds = ref<number[]>([]);
 
   const scannedTabIds = ref<number[]>([]);
-  const skippedTabs = ref<Array<{ tabId: number; title: string; reason: string }>>([]);
+  const skippedTabs = ref<SkippedTabInfo[]>([]);
   const isScanning = ref(false);
   const scanError = ref<string | null>(null);
   const lastScannedAt = ref<number | null>(null);
+  const scanProgress = ref<{
+    active: boolean;
+    completed: number;
+    total: number;
+    cachedHits: number;
+  }>({ active: false, completed: 0, total: 0, cachedHits: 0 });
+  const includeBackgroundImages = ref(DEFAULT_USER_SETTINGS.scanPreferences.includeBackgroundImages);
+  const includeIframes = ref(DEFAULT_USER_SETTINGS.scanPreferences.includeIframes);
+  let activeScanPort: chrome.runtime.Port | null = null;
 
   const filter = ref<FilterConfig>(createDefaultFilterConfig());
   const viewMode = ref<'grid' | 'list'>('grid');
@@ -107,6 +120,9 @@ export const useMediaStore = defineStore('media', () => {
   const videoCount = computed(() => items.value.filter((i) => i.type === 'video').length);
   const activeTab = computed(() => tabs.value.find((t) => t.active) ?? null);
   const scannableTabs = computed(() => tabs.value.filter((t) => t.scannable));
+  const retryableSkippedTabs = computed(() =>
+    skippedTabs.value.filter((s) => s.retryable !== false)
+  );
 
   const scannedTabLookup = computed(() => {
     const map = new Map<number, { id: number; title: string; domain: string }>();
@@ -192,6 +208,8 @@ export const useMediaStore = defineStore('media', () => {
       filter.value.minWidth = settings.scanPreferences.defaultMinSize;
       filter.value.minHeight = settings.scanPreferences.defaultMinSize;
     }
+    includeBackgroundImages.value = settings.scanPreferences.includeBackgroundImages;
+    includeIframes.value = settings.scanPreferences.includeIframes;
   }
 
   async function saveCurrentAsPreset(name: string): Promise<void> {
@@ -310,49 +328,261 @@ export const useMediaStore = defineStore('media', () => {
     selectedTabIds.value = pool.filter((id) => !current.has(id));
   }
 
-  async function scanTargetTabs(explicitTabIds?: number[]): Promise<void> {
+  function mergeIntoMediaMap(map: Map<string, MediaItem>, incomingList: MediaItem[]): void {
+    for (const incoming of incomingList) {
+      const existing = map.get(incoming.url);
+      if (existing) {
+        for (const tid of incoming.sourceTabIds) {
+          if (!existing.sourceTabIds.includes(tid)) {
+            existing.sourceTabIds.push(tid);
+          }
+        }
+        if ((incoming.width ?? 0) > (existing.width ?? 0)) existing.width = incoming.width;
+        if ((incoming.height ?? 0) > (existing.height ?? 0)) existing.height = incoming.height;
+        if (!existing.previewUrl && incoming.previewUrl) existing.previewUrl = incoming.previewUrl;
+        if (!existing.mimeType && incoming.mimeType) existing.mimeType = incoming.mimeType;
+      } else {
+        map.set(incoming.url, {
+          ...incoming,
+          sourceTabIds: [...incoming.sourceTabIds],
+        });
+      }
+    }
+  }
+
+  function finalizeScanResult(result: ScanTabsResult): void {
+    items.value = result.items;
+    scannedTabIds.value = result.scannedTabIds;
+    skippedTabs.value = result.skippedTabs;
+    lastScannedAt.value = result.scannedAt;
+
+    filter.value.tabIds = filter.value.tabIds.filter((id) => result.scannedTabIds.includes(id));
+
+    const presentIds = new Set(result.items.map((i) => i.id));
+    const keptSelection = new Set<string>();
+    for (const id of selectedMediaIds.value) {
+      if (presentIds.has(id)) keptSelection.add(id);
+    }
+    selectedMediaIds.value = keptSelection;
+    lastInteractedId.value = null;
+  }
+
+  function runStreamingScan(
+    payload: ScanStreamRequest['payload'],
+    mergeWithExisting = false
+  ): Promise<ScanTabsResult> {
+    return new Promise<ScanTabsResult>((resolve, reject) => {
+      if (activeScanPort) {
+        try {
+          activeScanPort.disconnect();
+        } catch {
+          // ignore
+        }
+        activeScanPort = null;
+      }
+
+      const port = chrome.runtime.connect({ name: SCAN_PORT_NAME });
+      activeScanPort = port;
+      let settled = false;
+      const streamMap = new Map<string, MediaItem>();
+      const streamedTabIds = new Set<number>();
+      const preservedSkipped: SkippedTabInfo[] = mergeWithExisting
+        ? skippedTabs.value.filter((s) => s.retryable === false)
+        : [];
+
+      if (mergeWithExisting) {
+        mergeIntoMediaMap(streamMap, items.value);
+        for (const id of scannedTabIds.value) streamedTabIds.add(id);
+      }
+
+      const cleanup = (): void => {
+        if (activeScanPort === port) {
+          activeScanPort = null;
+        }
+        try {
+          port.disconnect();
+        } catch {
+          // ignore
+        }
+      };
+
+      port.onMessage.addListener((event: ScanStreamEvent) => {
+        if (settled) return;
+
+        switch (event.type) {
+          case 'SCAN_STARTED': {
+            if (!mergeWithExisting) {
+              streamMap.clear();
+              streamedTabIds.clear();
+              items.value = [];
+              scannedTabIds.value = [];
+            }
+            skippedTabs.value = [...preservedSkipped, ...event.skippedTabs];
+            scanProgress.value = {
+              active: true,
+              completed: 0,
+              total: event.totalTabs,
+              cachedHits: 0,
+            };
+            break;
+          }
+
+          case 'SCAN_TAB_RESULT': {
+            mergeIntoMediaMap(streamMap, event.tabItems);
+            streamedTabIds.add(event.tabId);
+            items.value = Array.from(streamMap.values());
+            scannedTabIds.value = Array.from(streamedTabIds);
+            scanProgress.value = {
+              active: true,
+              completed: event.completedTabs,
+              total: event.totalTabs,
+              cachedHits: scanProgress.value.cachedHits + (event.fromCache ? 1 : 0),
+            };
+            break;
+          }
+
+          case 'SCAN_TAB_SKIPPED': {
+            skippedTabs.value = [...skippedTabs.value, event.skipped];
+            scanProgress.value = {
+              ...scanProgress.value,
+              completed: event.completedTabs,
+              total: event.totalTabs,
+            };
+            break;
+          }
+
+          case 'SCAN_COMPLETE': {
+            settled = true;
+            scanProgress.value = {
+              active: false,
+              completed: scanProgress.value.total,
+              total: scanProgress.value.total,
+              cachedHits: event.cachedHits,
+            };
+            cleanup();
+            if (mergeWithExisting) {
+              mergeIntoMediaMap(streamMap, event.result.items);
+              for (const id of event.result.scannedTabIds) streamedTabIds.add(id);
+              resolve({
+                items: Array.from(streamMap.values()),
+                scannedTabIds: Array.from(streamedTabIds),
+                skippedTabs: [...preservedSkipped, ...event.result.skippedTabs],
+                scannedAt: event.result.scannedAt,
+              });
+            } else {
+              resolve(event.result);
+            }
+            break;
+          }
+
+          case 'SCAN_ERROR': {
+            settled = true;
+            cleanup();
+            reject(new Error(event.error));
+            break;
+          }
+        }
+      });
+
+      port.onDisconnect.addListener(() => {
+        if (!settled) {
+          settled = true;
+          if (activeScanPort === port) activeScanPort = null;
+          reject(new Error('掃描連線已中斷，請重試'));
+        }
+      });
+
+      const request: ScanStreamRequest = {
+        type: 'START_SCAN_STREAM',
+        payload,
+      };
+      port.postMessage(request);
+    });
+  }
+
+  async function scanTargetTabs(
+    explicitTabIds?: number[],
+    opts?: { forceRefresh?: boolean; mergeWithExisting?: boolean }
+  ): Promise<void> {
     isScanning.value = true;
     scanError.value = null;
+    scanProgress.value = { active: true, completed: 0, total: 0, cachedHits: 0 };
+    const mergeWithExisting = Boolean(opts?.mergeWithExisting);
     try {
-      await refreshTabs(allWindows.value);
+      // Avoid blocking scan start with redundant tab-list refresh when tabs are already loaded
+      if (tabs.value.length === 0) {
+        await refreshTabs(allWindows.value);
+      } else {
+        void refreshTabs(allWindows.value);
+      }
+
       const tabIdsToScan =
         explicitTabIds ?? (scanMode.value === 'multi' ? selectedTabIds.value : undefined);
 
-      if (scanMode.value === 'multi' && (!tabIdsToScan || tabIdsToScan.length === 0)) {
+      if (
+        !explicitTabIds &&
+        scanMode.value === 'multi' &&
+        (!tabIdsToScan || tabIdsToScan.length === 0)
+      ) {
         scanError.value = '請至少勾選一個可掃描分頁';
         return;
       }
 
-      const result = await sendRuntimeMessage<ScanTabsResult>({
-        type: 'SCAN_TABS',
-        payload: {
-          tabIds: tabIdsToScan,
-        },
-      });
-      items.value = result.items;
-      scannedTabIds.value = result.scannedTabIds;
-      skippedTabs.value = result.skippedTabs;
-      lastScannedAt.value = result.scannedAt;
+      const payload: ScanStreamRequest['payload'] = {
+        tabIds: tabIdsToScan,
+        includeBackgroundImages: includeBackgroundImages.value,
+        includeIframes: includeIframes.value,
+        forceRefresh: Boolean(opts?.forceRefresh),
+      };
 
-      filter.value.tabIds = filter.value.tabIds.filter((id) => result.scannedTabIds.includes(id));
-
-      const presentIds = new Set(result.items.map((i) => i.id));
-      const keptSelection = new Set<string>();
-      for (const id of selectedMediaIds.value) {
-        if (presentIds.has(id)) keptSelection.add(id);
+      let result: ScanTabsResult;
+      if (typeof chrome.runtime?.connect === 'function') {
+        result = await runStreamingScan(payload, mergeWithExisting);
+      } else {
+        const raw = await sendRuntimeMessage<ScanTabsResult>({
+          type: 'SCAN_TABS',
+          payload,
+        });
+        if (mergeWithExisting) {
+          const mergedMap = new Map<string, MediaItem>();
+          mergeIntoMediaMap(mergedMap, items.value);
+          mergeIntoMediaMap(mergedMap, raw.items);
+          const mergedIds = Array.from(new Set([...scannedTabIds.value, ...raw.scannedTabIds]));
+          const preservedSkipped = skippedTabs.value.filter((s) => s.retryable === false);
+          result = {
+            items: Array.from(mergedMap.values()),
+            scannedTabIds: mergedIds,
+            skippedTabs: [...preservedSkipped, ...raw.skippedTabs],
+            scannedAt: raw.scannedAt,
+          };
+        } else {
+          result = raw;
+        }
       }
-      selectedMediaIds.value = keptSelection;
-      lastInteractedId.value = null;
+
+      finalizeScanResult(result);
     } catch (err) {
       scanError.value = err instanceof Error ? err.message : String(err);
     } finally {
       isScanning.value = false;
+      scanProgress.value = { ...scanProgress.value, active: false };
     }
   }
 
-  async function scanCurrentTab(): Promise<void> {
+  async function retrySkippedTabs(): Promise<void> {
+    const retryIds = retryableSkippedTabs.value.map((s) => s.tabId);
+    if (retryIds.length === 0 || isScanning.value) return;
+    await scanTargetTabs(retryIds, { forceRefresh: true, mergeWithExisting: true });
+    const remaining = retryableSkippedTabs.value.length;
+    const recovered = Math.max(0, retryIds.length - remaining);
+    if (recovered > 0) {
+      showToast('ok', `已成功補掃 ${recovered} 個失敗分頁`);
+    }
+  }
+
+  async function scanCurrentTab(forceRefresh = true): Promise<void> {
     scanMode.value = 'current';
-    await scanTargetTabs(undefined);
+    await scanTargetTabs(undefined, { forceRefresh });
   }
 
   function setMediaTypes(types: MediaType[]): void {
@@ -589,6 +819,9 @@ export const useMediaStore = defineStore('media', () => {
     isScanning,
     scanError,
     lastScannedAt,
+    scanProgress,
+    includeBackgroundImages,
+    includeIframes,
     filter,
     viewMode,
     selectedMediaIds,
@@ -614,6 +847,7 @@ export const useMediaStore = defineStore('media', () => {
     videoCount,
     activeTab,
     scannableTabs,
+    retryableSkippedTabs,
     scannedTabLookup,
     selectedItems,
     batchTargetItems,
@@ -636,6 +870,7 @@ export const useMediaStore = defineStore('media', () => {
     clearSelectedTabs,
     invertSelectedTabs,
     scanTargetTabs,
+    retrySkippedTabs,
     scanCurrentTab,
     setMediaTypes,
     toggleExtensionFilter,

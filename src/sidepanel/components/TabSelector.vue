@@ -35,11 +35,17 @@ async function toggleAllWindows(): Promise<void> {
   await mediaStore.refreshTabs(!mediaStore.allWindows);
 }
 
-async function handleScan(): Promise<void> {
+const scanPercent = computed(() => {
+  const { completed, total } = mediaStore.scanProgress;
+  if (total <= 0) return 0;
+  return Math.min(100, Math.round((completed / total) * 100));
+});
+
+async function handleScan(forceRefresh = false): Promise<void> {
   if (mediaStore.scanMode === 'multi') {
     showMultiDrawer.value = false;
   }
-  await mediaStore.scanTargetTabs();
+  await mediaStore.scanTargetTabs(undefined, { forceRefresh });
 }
 </script>
 
@@ -95,7 +101,7 @@ async function handleScan(): Promise<void> {
           type="button"
           class="btn-primary py-1.5 px-3"
           :disabled="mediaStore.isScanning"
-          @click="handleScan"
+          @click="handleScan(false)"
         >
           <span
             class="text-xs"
@@ -106,7 +112,9 @@ async function handleScan(): Promise<void> {
           <span>
             {{
               mediaStore.isScanning
-                ? '掃描中'
+                ? mediaStore.scanProgress.total > 1
+                  ? `掃描中 ${mediaStore.scanProgress.completed}/${mediaStore.scanProgress.total}`
+                  : '掃描中'
                 : mediaStore.scanMode === 'multi'
                   ? `掃描 (${mediaStore.selectedTabIds.length})`
                   : '掃描'
@@ -136,6 +144,17 @@ async function handleScan(): Promise<void> {
       >
         {{ mediaStore.filteredItems.length }}/{{ mediaStore.items.length }}
       </span>
+    </div>
+
+    <!-- Streaming Multi-Tab Progress Bar -->
+    <div
+      v-if="mediaStore.isScanning && mediaStore.scanProgress.total > 1"
+      class="h-0.5 w-full bg-surface-2 overflow-hidden"
+    >
+      <div
+        class="h-full bg-accent transition-[width] duration-150"
+        :style="{ width: `${scanPercent}%` }"
+      />
     </div>
 
     <!-- Collapsible Multi-Tab Selection Drawer -->
@@ -205,6 +224,40 @@ async function handleScan(): Promise<void> {
         </span>
       </div>
 
+      <!-- Quick Scan Speed Options -->
+      <div
+        class="flex items-center justify-between gap-2 pt-1 pb-0.5 border-t border-line-subtle/60 text-[11px] text-ink-secondary"
+      >
+        <div class="flex items-center gap-3">
+          <label class="flex items-center gap-1 cursor-pointer">
+            <input
+              v-model="mediaStore.includeBackgroundImages"
+              type="checkbox"
+              class="w-3 h-3 accent-accent cursor-pointer"
+            />
+            <span>含背景圖</span>
+          </label>
+          <label class="flex items-center gap-1 cursor-pointer">
+            <input
+              v-model="mediaStore.includeIframes"
+              type="checkbox"
+              class="w-3 h-3 accent-accent cursor-pointer"
+            />
+            <span>含 iframe</span>
+          </label>
+        </div>
+        <button
+          type="button"
+          class="text-[11px] text-ink-muted hover:text-accent cursor-pointer flex items-center gap-1"
+          :disabled="mediaStore.isScanning"
+          title="忽略背景分頁快取，強制重新掃描所有已勾選分頁"
+          @click="handleScan(true)"
+        >
+          <span class="i-lucide-rotate-cw text-[10px]" />
+          <span>強制重掃</span>
+        </button>
+      </div>
+
       <ul class="max-h-48 overflow-y-auto space-y-1.5">
         <li
           v-for="tab in visibleTabs"
@@ -241,6 +294,18 @@ async function handleScan(): Promise<void> {
                 class="text-[10px] font-mono font-semibold px-1.5 rounded bg-info/18 text-info border border-info/35 shrink-0"
               >
                 ACTIVE
+              </span>
+              <span
+                v-else-if="tab.discarded"
+                class="text-[10px] font-mono font-semibold px-1.5 rounded bg-warn/18 text-warn border border-warn/35 shrink-0"
+              >
+                休眠
+              </span>
+              <span
+                v-else-if="tab.frozen"
+                class="text-[10px] font-mono font-semibold px-1.5 rounded bg-warn/14 text-warn border border-warn/30 shrink-0"
+              >
+                凍結
               </span>
             </div>
             <p v-if="tab.scannable" class="text-[11px] font-mono text-ink-muted truncate mt-0.5">

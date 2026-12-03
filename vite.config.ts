@@ -44,7 +44,7 @@ function mv3ExtensionPlugin(): Plugin {
         },
       });
 
-      // Bundle Content Script as classic IIFE returning the extraction Promise
+      // Bundle Content Script as classic IIFE, expose reusable global extractor, and return Promise
       await esbuild({
         entryPoints: [resolve(srcDir, 'content/media-extractor.ts')],
         outfile: resolve(distDir, 'content/media-extractor.js'),
@@ -52,7 +52,7 @@ function mv3ExtensionPlugin(): Plugin {
         format: 'iife',
         globalName: '__mediaBatchExtractor',
         footer: {
-          js: '__mediaBatchExtractor.runMediaExtraction();',
+          js: 'globalThis.__mediaBatchExtractor = __mediaBatchExtractor;\n__mediaBatchExtractor.runMediaExtraction();',
         },
         platform: 'browser',
         target: 'chrome116',

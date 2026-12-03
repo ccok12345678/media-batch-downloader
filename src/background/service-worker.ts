@@ -1,5 +1,11 @@
-import type { ExtensionMessage, MessageResponse } from '../shared/types';
-import { listScannableTabs, scanTabs } from './tab-scanner';
+import {
+  SCAN_PORT_NAME,
+  type ExtensionMessage,
+  type MessageResponse,
+  type ScanStreamEvent,
+  type ScanStreamRequest,
+} from '../shared/types';
+import { invalidateTabScanState, listScannableTabs, scanTabs } from './tab-scanner';
 import {
   bindDownloadIdToIntent,
   handleDeterminingFilename,
@@ -38,6 +44,101 @@ chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
 
 chrome.downloads.onChanged.addListener((delta) => {
   void handleDownloadDelta(delta);
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.status === 'loading' || typeof changeInfo.url === 'string') {
+    void invalidateTabScanState(tabId);
+  }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  void invalidateTabScanState(tabId);
+});
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== SCAN_PORT_NAME) return;
+
+  let disconnected = false;
+  let activeAbort: AbortController | null = null;
+
+  const postEvent = (event: ScanStreamEvent): void => {
+    if (disconnected) return;
+    try {
+      port.postMessage(event);
+    } catch {
+      disconnected = true;
+      activeAbort?.abort();
+    }
+  };
+
+  port.onDisconnect.addListener(() => {
+    disconnected = true;
+    activeAbort?.abort();
+  });
+
+  port.onMessage.addListener((msg: ScanStreamRequest) => {
+    if (msg?.type !== 'START_SCAN_STREAM') return;
+
+    activeAbort?.abort();
+    const controller = new AbortController();
+    activeAbort = controller;
+
+    void (async () => {
+      try {
+        const result = await scanTabs({
+          tabIds: msg.payload?.tabIds,
+          includeBackgroundImages: msg.payload?.includeBackgroundImages,
+          includeSvg: msg.payload?.includeSvg,
+          includeIframes: msg.payload?.includeIframes,
+          forceRefresh: msg.payload?.forceRefresh,
+          signal: controller.signal,
+          onStart: ({ totalTabs, skippedTabs }) => {
+            postEvent({ type: 'SCAN_STARTED', totalTabs, skippedTabs });
+          },
+          onTabResult: ({ completedTabs, totalTabs, tab, tabItems, fromCache }) => {
+            postEvent({
+              type: 'SCAN_TAB_RESULT',
+              completedTabs,
+              totalTabs,
+              tabId: tab.id as number,
+              tabTitle: tab.title || tab.url || `Tab #${tab.id}`,
+              tabItems,
+              fromCache,
+            });
+          },
+          onTabSkipped: ({ completedTabs, totalTabs, skipped }) => {
+            postEvent({
+              type: 'SCAN_TAB_SKIPPED',
+              completedTabs,
+              totalTabs,
+              skipped,
+            });
+          },
+        });
+
+        if (!controller.signal.aborted) {
+          postEvent({
+            type: 'SCAN_COMPLETE',
+            result: {
+              items: result.items,
+              scannedTabIds: result.scannedTabIds,
+              skippedTabs: result.skippedTabs,
+              scannedAt: result.scannedAt,
+            },
+            cachedHits: result.cachedHits,
+          });
+        }
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          postEvent({
+            type: 'SCAN_ERROR',
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    })();
+  });
 });
 
 void configureSidePanelBehavior();
@@ -94,8 +195,18 @@ async function handleMessage(message: ExtensionMessage): Promise<MessageResponse
         tabIds: message.payload?.tabIds,
         includeBackgroundImages: message.payload?.includeBackgroundImages,
         includeSvg: message.payload?.includeSvg,
+        includeIframes: message.payload?.includeIframes,
+        forceRefresh: message.payload?.forceRefresh,
       });
-      return { ok: true, data: result };
+      return {
+        ok: true,
+        data: {
+          items: result.items,
+          scannedTabIds: result.scannedTabIds,
+          skippedTabs: result.skippedTabs,
+          scannedAt: result.scannedAt,
+        },
+      };
     }
 
     case 'DOWNLOAD_SINGLE': {

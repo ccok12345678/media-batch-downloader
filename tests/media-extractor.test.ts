@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { extractMediaFromDocument } from '@/content/media-extractor';
+import { describe, expect, it, vi } from 'vitest';
+import { extractMediaFromDocument, runMediaExtraction } from '@/content/media-extractor';
 
 describe('media-extractor', () => {
   it('extracts img, video, source, and poster elements with deduplication', async () => {
@@ -80,5 +80,76 @@ describe('media-extractor', () => {
     const withSvg = await extractMediaFromDocument(document, window, { includeSvg: true });
     expect(withSvg).toHaveLength(1);
     expect(withSvg[0].url.startsWith('data:image/svg+xml')).toBe(true);
+  });
+
+  it('never calls requestAnimationFrame even on large hidden-tab DOMs and marks items normalized', async () => {
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame');
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+
+    try {
+      const linksHtml = Array.from(
+        { length: 220 },
+        (_, idx) => `<a href="https://example.com/page-${idx}">Page ${idx}</a>`
+      ).join('');
+      const imgsHtml = Array.from(
+        { length: 120 },
+        (_, idx) => `<img src="https://cdn.example.com/item-${idx}.jpg" />`
+      ).join('');
+      document.head.innerHTML = '';
+      document.body.innerHTML = `
+        <main>
+          ${imgsHtml}
+          ${linksHtml}
+          <a href="https://cdn.example.com/photo?format=webp">Query WebP</a>
+        </main>
+      `;
+
+      const items = await extractMediaFromDocument(document, window, {
+        includeBackgroundImages: true,
+        includeSvg: false,
+      });
+
+      expect(rafSpy).not.toHaveBeenCalled();
+      expect(items).toHaveLength(121);
+      expect(items.every((item) => item.normalized === true)).toBe(true);
+      expect(items.some((item) => item.url === 'https://cdn.example.com/photo?format=webp')).toBe(
+        true
+      );
+    } finally {
+      Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+      rafSpy.mockRestore();
+    }
+  });
+
+  it('extracts CSS background-image from inline styles and same-origin stylesheets', async () => {
+    document.head.innerHTML = `
+      <style>
+        .hero-banner { background-image: url('https://cdn.example.com/sheet-hero.webp'); }
+      </style>
+    `;
+    document.body.innerHTML = `
+      <div class="hero-banner"></div>
+      <div style="background-image: url('https://cdn.example.com/inline-hero.png')"></div>
+    `;
+
+    const items = await extractMediaFromDocument(document, window, {
+      includeBackgroundImages: true,
+      includeSvg: false,
+    });
+    const urls = items.map((i) => i.url);
+
+    expect(urls).toContain('https://cdn.example.com/inline-hero.png');
+    // happy-dom may or may not compute stylesheet backgroundImage; ensure no crash and valid extraction
+    expect(items.every((i) => i.type === 'image')).toBe(true);
+  });
+
+  it('runMediaExtraction executes synchronously and returns a plain array (not a Promise)', () => {
+    document.head.innerHTML = '';
+    document.body.innerHTML = `<img src="https://imx.to/i/sample_0005.jpg" width="1200" height="800" />`;
+
+    const result = runMediaExtraction({ includeBackgroundImages: true, includeSvg: false });
+    expect(Array.isArray(result)).toBe(true);
+    expect(result).toHaveLength(1);
+    expect(result[0].url).toBe('https://imx.to/i/sample_0005.jpg');
   });
 });

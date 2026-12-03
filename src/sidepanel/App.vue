@@ -109,11 +109,34 @@ onUnmounted(() => {
 
       <div
         v-else-if="mediaStore.skippedTabs.length > 0"
-        class="mx-3 mt-2 rounded-md bg-warn/12 border border-warn/40 px-2.5 py-1.5 text-xs text-warn shrink-0 max-h-20 overflow-y-auto"
+        class="mx-3 mt-2 rounded-md bg-warn/12 border border-warn/40 px-2.5 py-1.5 text-xs text-warn shrink-0"
       >
-        <div v-for="skip in mediaStore.skippedTabs" :key="skip.tabId" class="flex items-start gap-1.5">
-          <span class="i-lucide-shield-alert shrink-0 mt-0.5" />
-          <span class="break-all">{{ skip.title }}：{{ skip.reason }}</span>
+        <div
+          v-if="mediaStore.retryableSkippedTabs.length > 0"
+          class="flex items-center justify-between gap-2 pb-1 mb-1 border-b border-warn/25"
+        >
+          <span class="font-medium">
+            {{ mediaStore.skippedTabs.length }} 個分頁掃描略過或失敗
+          </span>
+          <button
+            type="button"
+            class="px-2 py-0.5 rounded bg-warn/20 hover:bg-warn/30 text-warn font-medium text-[11px] flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-50"
+            :disabled="mediaStore.isScanning"
+            @click="mediaStore.retrySkippedTabs()"
+          >
+            <span class="i-lucide-rotate-cw text-[10px]" />
+            <span>重試失敗分頁 ({{ mediaStore.retryableSkippedTabs.length }})</span>
+          </button>
+        </div>
+        <div class="max-h-20 overflow-y-auto space-y-0.5">
+          <div
+            v-for="skip in mediaStore.skippedTabs"
+            :key="skip.tabId"
+            class="flex items-start gap-1.5"
+          >
+            <span class="i-lucide-shield-alert shrink-0 mt-0.5" />
+            <span class="break-all">{{ skip.title }}：{{ skip.reason }}</span>
+          </div>
         </div>
       </div>
 

@@ -8,30 +8,80 @@ import {
   resolveAbsoluteUrl,
 } from '../shared/url-utils';
 
+export const EXTRACTOR_VERSION = 3;
+
 export interface ExtractionOptions {
   includeBackgroundImages?: boolean;
   includeSvg?: boolean;
 }
 
-const BATCH_SIZE = 80;
 const LAZY_SRC_ATTRS = ['data-src', 'data-original', 'data-lazy-src', 'data-url', 'data-hi-res-src'];
 const LAZY_SRCSET_ATTRS = ['data-srcset', 'data-lazy-srcset'];
 const CSS_URL_REGEX = /url\(\s*(['"]?)(.*?)\1\s*\)/gi;
 
-async function yieldToMainThread(win: Window): Promise<void> {
-  if (typeof win.requestAnimationFrame === 'function') {
-    await new Promise<void>((resolve) => {
-      win.requestAnimationFrame(() => resolve());
-    });
-  }
-  const maybeScheduler = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler;
-  if (typeof maybeScheduler?.yield === 'function') {
-    await maybeScheduler.yield();
-  }
+// Fast pre-filter for <a href> to avoid constructing URL objects on normal page links
+const MEDIA_HREF_HINT_REGEX =
+  /\.(?:jpe?g|png|gif|webp|avif|svg|bmp|ico|tiff?|jfif|heic|mp4|webm|mov|m4v|ogv|ogg|avi|mkv|flv|wmv)(?:[?#]|$)|[?&](?:format|fm|ext)=/i;
+
+// Tags that virtually never carry meaningful CSS background-image assets
+const SKIP_BG_TAGS = new Set([
+  'SCRIPT',
+  'STYLE',
+  'NOSCRIPT',
+  'TEMPLATE',
+  'META',
+  'LINK',
+  'BR',
+  'HR',
+  'WBR',
+  'SVG',
+  'PATH',
+  'CIRCLE',
+  'RECT',
+  'LINE',
+  'POLYGON',
+  'POLYLINE',
+  'ELLIPSE',
+  'G',
+  'DEFS',
+  'USE',
+  'SYMBOL',
+  'OPTION',
+  'OPTGROUP',
+  'TRACK',
+  'SOURCE',
+  'PARAM',
+  'COL',
+  'COLGROUP',
+  'AREA',
+  'BASE',
+  'TITLE',
+  'HEAD',
+  'IMG',
+  'VIDEO',
+  'AUDIO',
+  'CANVAS',
+  'IFRAME',
+  'INPUT',
+  'TEXTAREA',
+  'SELECT',
+]);
+
+// Hard synchronous time & element budgets so extraction never hangs throttled/frozen tabs
+const FALLBACK_BG_ELEMENT_CAP = 1000;
+const FALLBACK_BG_TIME_BUDGET_MS = 80;
+const RULE_MATCH_CAP = 200;
+const SVG_ELEMENT_CAP = 300;
+const SVG_TIME_BUDGET_MS = 120;
+
+function nowMs(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
 }
 
 function extractCssUrls(bgValue: string): string[] {
-  if (!bgValue || bgValue === 'none') return [];
+  if (!bgValue || bgValue === 'none' || !bgValue.includes('url(')) return [];
   const urls: string[] = [];
   let match: RegExpExecArray | null = null;
   CSS_URL_REGEX.lastIndex = 0;
@@ -42,11 +92,105 @@ function extractCssUrls(bgValue: string): string[] {
   return urls;
 }
 
-export async function extractMediaFromDocument(
+interface BgRuleCandidate {
+  selector: string;
+  pseudo: '::before' | '::after' | null;
+}
+
+function splitCssSelectorList(selectorText: string): string[] {
+  const selectors: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < selectorText.length; i++) {
+    const ch = selectorText[i];
+    if (ch === '(' || ch === '[') depth++;
+    else if (ch === ')' || ch === ']') depth = Math.max(0, depth - 1);
+    else if (ch === ',' && depth === 0) {
+      const part = selectorText.slice(start, i).trim();
+      if (part) selectors.push(part);
+      start = i + 1;
+    }
+  }
+  const tail = selectorText.slice(start).trim();
+  if (tail) selectors.push(tail);
+  return selectors;
+}
+
+function collectBackgroundRulesFromStyleSheets(doc: Document): {
+  candidates: BgRuleCandidate[];
+  hasCrossOriginStylesheet: boolean;
+} {
+  const candidates: BgRuleCandidate[] = [];
+  const seenKeys = new Set<string>();
+  let hasCrossOriginStylesheet = false;
+
+  const sheets = doc.styleSheets;
+  if (!sheets || sheets.length === 0) {
+    return { candidates, hasCrossOriginStylesheet };
+  }
+
+  const walkRules = (rules: CSSRuleList): void => {
+    for (let i = 0; i < rules.length; i++) {
+      const rule = rules[i];
+      if (!rule) continue;
+
+      if ('cssRules' in rule && (rule as CSSGroupingRule).cssRules) {
+        try {
+          walkRules((rule as CSSGroupingRule).cssRules);
+        } catch {
+          // ignore inaccessible nested rules
+        }
+        continue;
+      }
+
+      const styleRule = rule as CSSStyleRule;
+      if (!styleRule.selectorText || !styleRule.style) continue;
+
+      const bgVal = styleRule.style.backgroundImage || styleRule.style.background || '';
+      if (!bgVal || !bgVal.includes('url(')) continue;
+
+      for (const rawSel of splitCssSelectorList(styleRule.selectorText)) {
+        const pseudoMatch = /::?(before|after)$/i.exec(rawSel);
+        const pseudo = pseudoMatch
+          ? (`::${pseudoMatch[1].toLowerCase()}` as '::before' | '::after')
+          : null;
+        const baseSelector = pseudo ? rawSel.slice(0, pseudoMatch!.index).trim() : rawSel;
+        if (!baseSelector) continue;
+
+        const key = `${baseSelector}|${pseudo ?? ''}`;
+        if (seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        candidates.push({ selector: baseSelector, pseudo });
+      }
+    }
+  };
+
+  for (let i = 0; i < sheets.length; i++) {
+    const sheet = sheets[i];
+    if (!sheet || sheet.disabled) continue;
+    try {
+      const rules = sheet.cssRules;
+      if (rules) walkRules(rules);
+    } catch {
+      // Cross-origin stylesheet blocks cssRules access
+      hasCrossOriginStylesheet = true;
+    }
+  }
+
+  return { candidates, hasCrossOriginStylesheet };
+}
+
+/**
+ * Fully synchronous DOM media extractor.
+ * Avoiding async continuations (rAF, timers, MessageChannel, chrome.storage IPC)
+ * prevents Chrome's background-tab throttling and tab freezing from stalling
+ * executeScript promises on multi-tab scans.
+ */
+export function extractMediaFromDocumentSync(
   doc: Document,
   win: Window,
   options: ExtractionOptions = {}
-): Promise<ExtractedRawMedia[]> {
+): ExtractedRawMedia[] {
   const includeBackgroundImages = options.includeBackgroundImages ?? true;
   const includeSvg = options.includeSvg ?? false;
   const baseUrl = doc.baseURI || win.location.href;
@@ -70,54 +214,63 @@ export async function extractMediaFromDocument(
     dedupMap.set(normalized, {
       ...item,
       url: normalized,
+      normalized: true,
       restricted: item.restricted ?? restriction.restricted,
       restrictionReason: item.restrictionReason ?? restriction.reason,
     });
   };
 
   // 1. Scan <img> elements (prioritize highest-res srcset, lazy-load attrs, currentSrc, src)
-  const images = Array.from(doc.querySelectorAll('img'));
-  for (let i = 0; i < images.length; i += BATCH_SIZE) {
-    const slice = images.slice(i, i + BATCH_SIZE);
-    for (const img of slice) {
-      const width = img.naturalWidth || img.width || undefined;
-      const height = img.naturalHeight || img.height || undefined;
+  const images = doc.querySelectorAll('img');
+  for (let i = 0; i < images.length; i++) {
+    const img = images[i];
+    const width = img.naturalWidth || img.width || undefined;
+    const height = img.naturalHeight || img.height || undefined;
 
-      // Highest resolution from srcset or data-srcset
-      const srcsetVal =
-        img.getAttribute('srcset') ||
-        LAZY_SRCSET_ATTRS.map((a) => img.getAttribute(a)).find(Boolean) ||
-        '';
-      const bestFromSrcset = srcsetVal ? parseBestSrcsetUrl(srcsetVal, baseUrl) : null;
-
-      // Lazy-load single URL attributes
-      const lazySrc = LAZY_SRC_ATTRS.map((a) => img.getAttribute(a)).find(
-        (v) => Boolean(v && v.trim())
-      );
-
-      const primaryCandidate =
-        bestFromSrcset || lazySrc || img.currentSrc || img.getAttribute('src') || '';
-
-      if (primaryCandidate) {
-        registerItem({
-          url: primaryCandidate,
-          type: 'image',
-          width,
-          height,
-          previewUrl: primaryCandidate,
-          sourceTag: bestFromSrcset ? 'img-srcset' : lazySrc ? 'img-lazy' : 'img',
-        });
+    let srcsetVal = img.getAttribute('srcset') || '';
+    if (!srcsetVal) {
+      for (const attr of LAZY_SRCSET_ATTRS) {
+        const val = img.getAttribute(attr);
+        if (val) {
+          srcsetVal = val;
+          break;
+        }
       }
     }
-    if (i + BATCH_SIZE < images.length) {
-      await yieldToMainThread(win);
+    const bestFromSrcset = srcsetVal ? parseBestSrcsetUrl(srcsetVal, baseUrl) : null;
+
+    let lazySrc: string | null = null;
+    if (!bestFromSrcset) {
+      for (const attr of LAZY_SRC_ATTRS) {
+        const val = img.getAttribute(attr);
+        if (val && val.trim()) {
+          lazySrc = val;
+          break;
+        }
+      }
+    }
+
+    const primaryCandidate =
+      bestFromSrcset || lazySrc || img.currentSrc || img.getAttribute('src') || '';
+
+    if (primaryCandidate) {
+      registerItem({
+        url: primaryCandidate,
+        type: 'image',
+        width,
+        height,
+        previewUrl: primaryCandidate,
+        sourceTag: bestFromSrcset ? 'img-srcset' : lazySrc ? 'img-lazy' : 'img',
+      });
     }
   }
 
   // 2. Scan <picture><source srcset>
-  const pictureSources = Array.from(doc.querySelectorAll('picture source'));
-  for (const source of pictureSources) {
+  const pictureSources = doc.querySelectorAll('picture source');
+  for (let i = 0; i < pictureSources.length; i++) {
+    const source = pictureSources[i];
     const srcset = source.getAttribute('srcset') || source.getAttribute('data-srcset') || '';
+    if (!srcset) continue;
     const best = parseBestSrcsetUrl(srcset, baseUrl);
     if (best) {
       registerItem({
@@ -131,80 +284,72 @@ export async function extractMediaFromDocument(
   }
 
   // 3. Scan <video> elements and nested <source>
-  const videos = Array.from(doc.querySelectorAll('video'));
-  for (let i = 0; i < videos.length; i += BATCH_SIZE) {
-    const slice = videos.slice(i, i + BATCH_SIZE);
-    for (const video of slice) {
-      const posterAttr = video.getAttribute('poster');
-      const resolvedPoster = posterAttr
-        ? (resolveAbsoluteUrl(posterAttr, baseUrl) ?? undefined)
-        : undefined;
-      if (resolvedPoster) {
-        registerItem({
-          url: resolvedPoster,
-          type: 'image',
-          previewUrl: resolvedPoster,
-          sourceTag: 'video-poster',
-        });
-      }
-
-      const width = video.videoWidth || video.clientWidth || undefined;
-      const height = video.videoHeight || video.clientHeight || undefined;
-
-      const primarySrc = video.currentSrc || video.getAttribute('src');
-      if (primarySrc) {
-        registerItem({
-          url: primarySrc,
-          type: 'video',
-          width,
-          height,
-          previewUrl: resolvedPoster,
-          sourceTag: 'video',
-        });
-      }
-
-      const sources = Array.from(video.querySelectorAll('source'));
-      for (const source of sources) {
-        const src = source.getAttribute('src');
-        if (!src) continue;
-        registerItem({
-          url: src,
-          type: 'video',
-          width,
-          height,
-          mimeType: source.getAttribute('type') || undefined,
-          previewUrl: resolvedPoster,
-          sourceTag: 'video-source',
-        });
-      }
+  const videos = doc.querySelectorAll('video');
+  for (let i = 0; i < videos.length; i++) {
+    const video = videos[i];
+    const posterAttr = video.getAttribute('poster');
+    const resolvedPoster = posterAttr
+      ? (resolveAbsoluteUrl(posterAttr, baseUrl) ?? undefined)
+      : undefined;
+    if (resolvedPoster) {
+      registerItem({
+        url: resolvedPoster,
+        type: 'image',
+        previewUrl: resolvedPoster,
+        sourceTag: 'video-poster',
+      });
     }
-    if (i + BATCH_SIZE < videos.length) {
-      await yieldToMainThread(win);
+
+    const width = video.videoWidth || video.clientWidth || undefined;
+    const height = video.videoHeight || video.clientHeight || undefined;
+
+    const primarySrc = video.currentSrc || video.getAttribute('src');
+    if (primarySrc) {
+      registerItem({
+        url: primarySrc,
+        type: 'video',
+        width,
+        height,
+        previewUrl: resolvedPoster,
+        sourceTag: 'video',
+      });
+    }
+
+    const sources = video.querySelectorAll('source');
+    for (let j = 0; j < sources.length; j++) {
+      const source = sources[j];
+      const src = source.getAttribute('src');
+      if (!src) continue;
+      registerItem({
+        url: src,
+        type: 'video',
+        width,
+        height,
+        mimeType: source.getAttribute('type') || undefined,
+        previewUrl: resolvedPoster,
+        sourceTag: 'video-source',
+      });
     }
   }
 
-  // 4. Scan <a href> pointing directly to image or video files
-  const links = Array.from(doc.querySelectorAll('a[href]'));
-  for (let i = 0; i < links.length; i += BATCH_SIZE) {
-    const slice = links.slice(i, i + BATCH_SIZE);
-    for (const anchor of slice) {
-      const href = anchor.getAttribute('href');
-      if (!href) continue;
-      const resolved = resolveAbsoluteUrl(href, baseUrl);
-      if (!resolved) continue;
-      const { ext } = extractFilenameAndExt(resolved);
-      const inferredType = inferMediaTypeFromExt(ext);
-      if (!inferredType) continue;
-      registerItem({
-        url: resolved,
-        type: inferredType,
-        previewUrl: inferredType === 'image' ? resolved : undefined,
-        sourceTag: 'anchor',
-      });
-    }
-    if (i + BATCH_SIZE < links.length) {
-      await yieldToMainThread(win);
-    }
+  // 4. Scan <a href> pointing directly to image or video files (with fast regex pre-filter)
+  const links = doc.querySelectorAll('a[href]');
+  for (let i = 0; i < links.length; i++) {
+    const href = links[i].getAttribute('href');
+    if (!href || !MEDIA_HREF_HINT_REGEX.test(href)) continue;
+
+    const resolved = resolveAbsoluteUrl(href, baseUrl);
+    if (!resolved) continue;
+    const { ext } = extractFilenameAndExt(resolved);
+    const inferredType = inferMediaTypeFromExt(ext);
+    if (!inferredType) continue;
+
+    registerItem({
+      url: resolved,
+      type: inferredType,
+      previewUrl: inferredType === 'image' ? resolved : undefined,
+      sourceTag: 'anchor',
+    });
   }
 
   // 5. Scan OpenGraph & Twitter Card meta tags
@@ -215,8 +360,9 @@ export async function extractMediaFromDocument(
     'meta[property="og:video"]',
     'meta[property="og:video:secure_url"]',
   ];
-  const metas = Array.from(doc.querySelectorAll(metaSelectors.join(',')));
-  for (const meta of metas) {
+  const metas = doc.querySelectorAll(metaSelectors.join(','));
+  for (let i = 0; i < metas.length; i++) {
+    const meta = metas[i];
     const content = meta.getAttribute('content');
     if (!content) continue;
     const prop = (meta.getAttribute('property') || meta.getAttribute('name') || '').toLowerCase();
@@ -229,53 +375,117 @@ export async function extractMediaFromDocument(
     });
   }
 
-  // 6. Scan CSS background-image on visible elements (batched for main-thread responsiveness)
+  // 6. Fast CSS background-image scan with hard time budget
   if (includeBackgroundImages) {
-    const allElements = Array.from(doc.querySelectorAll('body *'));
-    // Cap scan at 2500 elements to protect massive DOMs
-    const capped = allElements.slice(0, 2500);
-    for (let i = 0; i < capped.length; i += BATCH_SIZE) {
-      const slice = capped.slice(i, i + BATCH_SIZE);
-      for (const el of slice) {
+    const checkedElements = new WeakSet<Element>();
+    const hasGetComputedStyle = typeof win.getComputedStyle === 'function';
+
+    const inspectElementBg = (
+      el: Element,
+      pseudo: '::before' | '::after' | null = null,
+      preferInline = true
+    ): void => {
+      let bgValue = '';
+      if (!pseudo && preferInline) {
         const inlineBg = (el as HTMLElement).style?.backgroundImage;
-        let bgValue = inlineBg && inlineBg !== 'none' ? inlineBg : '';
-        if (!bgValue && typeof win.getComputedStyle === 'function') {
-          const computed = win.getComputedStyle(el);
-          if (computed.display === 'none' || computed.visibility === 'hidden') {
-            continue;
-          }
-          bgValue = computed.backgroundImage;
-        }
-        if (!bgValue || bgValue === 'none' || !bgValue.includes('url(')) continue;
-
-        const urls = extractCssUrls(bgValue);
-        if (urls.length === 0) continue;
-        const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
-        const width = rect && rect.width > 0 ? Math.round(rect.width) : undefined;
-        const height = rect && rect.height > 0 ? Math.round(rect.height) : undefined;
-
-        for (const u of urls) {
-          registerItem({
-            url: u,
-            type: 'image',
-            width,
-            height,
-            previewUrl: u,
-            sourceTag: 'css-bg',
-          });
+        if (inlineBg && inlineBg !== 'none' && inlineBg.includes('url(')) {
+          bgValue = inlineBg;
         }
       }
-      if (i + BATCH_SIZE < capped.length) {
-        await yieldToMainThread(win);
+      if (!bgValue && hasGetComputedStyle) {
+        const computed = pseudo ? win.getComputedStyle(el, pseudo) : win.getComputedStyle(el);
+        if (computed.display === 'none' || computed.visibility === 'hidden') {
+          return;
+        }
+        bgValue = computed.backgroundImage;
+      }
+
+      const urls = extractCssUrls(bgValue);
+      if (urls.length === 0) return;
+
+      const rect =
+        typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+      const width = rect && rect.width > 0 ? Math.round(rect.width) : undefined;
+      const height = rect && rect.height > 0 ? Math.round(rect.height) : undefined;
+
+      for (const u of urls) {
+        registerItem({
+          url: u,
+          type: 'image',
+          width,
+          height,
+          previewUrl: u,
+          sourceTag: 'css-bg',
+        });
+      }
+    };
+
+    // 6a. Inline background styles + <body>
+    if (doc.body) {
+      checkedElements.add(doc.body);
+      inspectElementBg(doc.body);
+    }
+    const inlineStyled = doc.querySelectorAll('[style*="url("]');
+    for (let i = 0; i < inlineStyled.length; i++) {
+      const el = inlineStyled[i];
+      checkedElements.add(el);
+      inspectElementBg(el, null, true);
+    }
+
+    // 6b. Same-origin stylesheet selectors with background url(...)
+    const { candidates, hasCrossOriginStylesheet } = collectBackgroundRulesFromStyleSheets(doc);
+    for (let c = 0; c < candidates.length; c++) {
+      const { selector, pseudo } = candidates[c];
+      let matched: NodeListOf<Element>;
+      try {
+        matched = doc.querySelectorAll(selector);
+      } catch {
+        continue;
+      }
+      const limit = Math.min(matched.length, RULE_MATCH_CAP);
+      for (let m = 0; m < limit; m++) {
+        const el = matched[m];
+        if (!pseudo) {
+          if (checkedElements.has(el)) continue;
+          checkedElements.add(el);
+        }
+        inspectElementBg(el, pseudo, false);
+      }
+    }
+
+    // 6c. Bounded TreeWalker fallback only if cross-origin stylesheets prevented rule inspection
+    if (hasCrossOriginStylesheet && doc.body && hasGetComputedStyle) {
+      const bgStart = nowMs();
+      const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_ELEMENT);
+      let scanned = 0;
+      let node = walker.nextNode();
+      while (node && scanned < FALLBACK_BG_ELEMENT_CAP) {
+        const el = node as Element;
+        if (!SKIP_BG_TAGS.has(el.tagName) && !checkedElements.has(el)) {
+          checkedElements.add(el);
+          inspectElementBg(el, null, false);
+          scanned++;
+          if ((scanned & 31) === 31 && nowMs() - bgStart >= FALLBACK_BG_TIME_BUDGET_MS) {
+            break;
+          }
+        }
+        node = walker.nextNode();
       }
     }
   }
 
-  // 7. Optional inline <svg> export
+  // 7. Optional inline <svg> export with time & count cap
   if (includeSvg) {
-    const svgs = Array.from(doc.querySelectorAll('svg'));
-    for (const svg of svgs) {
-      const rect = typeof svg.getBoundingClientRect === 'function' ? svg.getBoundingClientRect() : null;
+    const svgStart = nowMs();
+    const svgs = doc.querySelectorAll('svg');
+    const limit = Math.min(svgs.length, SVG_ELEMENT_CAP);
+    for (let i = 0; i < limit; i++) {
+      if ((i & 15) === 15 && nowMs() - svgStart >= SVG_TIME_BUDGET_MS) {
+        break;
+      }
+      const svg = svgs[i];
+      const rect =
+        typeof svg.getBoundingClientRect === 'function' ? svg.getBoundingClientRect() : null;
       const width = rect && rect.width > 0 ? Math.round(rect.width) : undefined;
       const height = rect && rect.height > 0 ? Math.round(rect.height) : undefined;
       if ((width && width < 16) || (height && height < 16)) continue;
@@ -301,8 +511,26 @@ export async function extractMediaFromDocument(
   return Array.from(dedupMap.values());
 }
 
-export async function runMediaExtraction(): Promise<ExtractedRawMedia[]> {
-  const options =
-    (globalThis as { __mediaBatchOptions?: ExtractionOptions }).__mediaBatchOptions ?? {};
-  return extractMediaFromDocument(document, window, options);
+/** Async wrapper preserved for caller/test compatibility */
+export async function extractMediaFromDocument(
+  doc: Document,
+  win: Window,
+  options: ExtractionOptions = {}
+): Promise<ExtractedRawMedia[]> {
+  return extractMediaFromDocumentSync(doc, win, options);
+}
+
+/**
+ * Synchronous entry point invoked by chrome.scripting.executeScript.
+ * Returns a plain array (not a Promise) so background/throttled tabs return
+ * immediately without waiting for async task queues.
+ */
+export function runMediaExtraction(overrideOptions?: ExtractionOptions): ExtractedRawMedia[] {
+  const globalHolder = globalThis as { __mediaBatchOptions?: ExtractionOptions };
+  const options = overrideOptions ?? globalHolder.__mediaBatchOptions ?? {};
+  // Clear one-shot global options after consumption so subsequent scans don't see stale flags
+  if (!overrideOptions && globalHolder.__mediaBatchOptions) {
+    delete globalHolder.__mediaBatchOptions;
+  }
+  return extractMediaFromDocumentSync(document, window, options);
 }

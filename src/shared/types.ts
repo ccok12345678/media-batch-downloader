@@ -32,6 +32,8 @@ export interface ExtractedRawMedia {
   sourceTag?: string;
   restricted?: boolean;
   restrictionReason?: string;
+  /** True when url has already been passed through normalizeUrl() */
+  normalized?: boolean;
 }
 
 export interface ScannableTab {
@@ -42,8 +44,17 @@ export interface ScannableTab {
   domain: string;
   favIconUrl?: string;
   active: boolean;
+  discarded?: boolean;
+  frozen?: boolean;
   scannable: boolean;
   unscannableReason?: string;
+}
+
+export interface SkippedTabInfo {
+  tabId: number;
+  title: string;
+  reason: string;
+  retryable?: boolean;
 }
 
 export interface FilterConfig {
@@ -93,6 +104,7 @@ export interface DownloadLocationConfig {
 export interface ScanPreferences {
   includeBackgroundImages: boolean;
   includeSvg: boolean;
+  includeIframes: boolean;
   defaultMinSize: number;
 }
 
@@ -141,7 +153,7 @@ export interface BatchDownloadItemInput {
 export interface ScanTabsResult {
   items: MediaItem[];
   scannedTabIds: number[];
-  skippedTabs: Array<{ tabId: number; title: string; reason: string }>;
+  skippedTabs: SkippedTabInfo[];
   scannedAt: number;
 }
 
@@ -164,6 +176,8 @@ export type ExtensionMessage =
         tabIds?: number[];
         includeBackgroundImages?: boolean;
         includeSvg?: boolean;
+        includeIframes?: boolean;
+        forceRefresh?: boolean;
       };
     }
   | {
@@ -201,3 +215,48 @@ export interface MessageResponse<T = unknown> {
   data?: T;
   error?: string;
 }
+
+// Streaming Scan Port Protocol
+export const SCAN_PORT_NAME = 'media-scan-stream';
+
+export interface ScanStreamRequest {
+  type: 'START_SCAN_STREAM';
+  payload: {
+    tabIds?: number[];
+    includeBackgroundImages?: boolean;
+    includeSvg?: boolean;
+    includeIframes?: boolean;
+    forceRefresh?: boolean;
+  };
+}
+
+export type ScanStreamEvent =
+  | {
+      type: 'SCAN_STARTED';
+      totalTabs: number;
+      skippedTabs: SkippedTabInfo[];
+    }
+  | {
+      type: 'SCAN_TAB_RESULT';
+      completedTabs: number;
+      totalTabs: number;
+      tabId: number;
+      tabTitle: string;
+      tabItems: MediaItem[];
+      fromCache?: boolean;
+    }
+  | {
+      type: 'SCAN_TAB_SKIPPED';
+      completedTabs: number;
+      totalTabs: number;
+      skipped: SkippedTabInfo;
+    }
+  | {
+      type: 'SCAN_COMPLETE';
+      result: ScanTabsResult;
+      cachedHits: number;
+    }
+  | {
+      type: 'SCAN_ERROR';
+      error: string;
+    };

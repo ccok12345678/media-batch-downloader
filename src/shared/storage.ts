@@ -27,6 +27,7 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   scanPreferences: {
     includeBackgroundImages: true,
     includeSvg: false,
+    includeIframes: false,
     defaultMinSize: 0,
   },
   notificationsEnabled: true,
@@ -38,6 +39,9 @@ export const STORAGE_KEYS = {
   RECENT_SUBDIRS: 'recentSubdirs',
   DOWNLOAD_QUEUE: 'downloadQueue',
   LAST_SCAN_RESULT: 'lastScanResult',
+  ACTIVE_SCAN_OPTIONS: 'activeScanOptions',
+  TAB_SCAN_CACHE: 'tabScanCache',
+  INJECTED_TABS: 'injectedTabs',
 } as const;
 
 export async function getUserSettings(): Promise<UserSettings> {

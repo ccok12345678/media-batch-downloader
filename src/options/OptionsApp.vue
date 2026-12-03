@@ -320,6 +320,15 @@ async function handleImportFile(event: Event): Promise<void> {
 
           <label class="flex items-center gap-2 text-xs text-ink-secondary cursor-pointer">
             <input
+              v-model="settings.scanPreferences.includeIframes"
+              type="checkbox"
+              class="accent-accent"
+            />
+            <span>掃描內嵌 &lt;iframe&gt; 框架（較耗時）</span>
+          </label>
+
+          <label class="flex items-center gap-2 text-xs text-ink-secondary cursor-pointer">
+            <input
               v-model="settings.notificationsEnabled"
               type="checkbox"
               class="accent-accent"
