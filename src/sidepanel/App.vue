@@ -1,12 +1,15 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
+import { onMounted, onUnmounted, ref } from 'vue';
 import { useMediaStore } from './stores/mediaStore';
+import { useDownloadStore } from './stores/downloadStore';
 import TabSelector from './components/TabSelector.vue';
 import FilterBar from './components/FilterBar.vue';
 import MediaGrid from './components/MediaGrid.vue';
 import BatchConfigBar from './components/BatchConfigBar.vue';
+import ProgressPanel from './components/ProgressPanel.vue';
 
 const mediaStore = useMediaStore();
+const downloadStore = useDownloadStore();
 const activeView = ref<'scan' | 'downloads'>('scan');
 
 function openOptions(): void {
@@ -14,12 +17,16 @@ function openOptions(): void {
 }
 
 onMounted(async () => {
-  await mediaStore.initPreferences();
+  await Promise.all([mediaStore.initPreferences(), downloadStore.init()]);
   await mediaStore.loadCachedScan();
   await mediaStore.refreshTabs(false);
   if (mediaStore.items.length === 0) {
     await mediaStore.scanCurrentTab();
   }
+});
+
+onUnmounted(() => {
+  downloadStore.dispose();
 });
 </script>
 
@@ -60,7 +67,7 @@ onMounted(async () => {
             </button>
             <button
               type="button"
-              class="px-2.5 py-1 text-[11px] font-medium rounded transition-colors cursor-pointer"
+              class="px-2.5 py-1 text-[11px] font-medium rounded transition-colors cursor-pointer flex items-center gap-1"
               :class="
                 activeView === 'downloads'
                   ? 'bg-surface-2 text-ink-primary'
@@ -68,7 +75,13 @@ onMounted(async () => {
               "
               @click="activeView = 'downloads'"
             >
-              進度
+              <span>進度</span>
+              <span
+                v-if="downloadStore.counts.active > 0"
+                class="font-mono text-[9px] px-1 rounded-full bg-accent text-white leading-tight"
+              >
+                {{ downloadStore.counts.active }}
+              </span>
             </button>
           </nav>
 
@@ -113,14 +126,8 @@ onMounted(async () => {
       <BatchConfigBar @batch-started="activeView = 'downloads'" />
     </main>
 
-    <!-- Downloads Tab Placeholder (Expanded in Phase 4) -->
-    <main v-else class="flex-1 flex flex-col items-center justify-center text-center p-6 text-ink-muted gap-2">
-      <span class="i-lucide-activity text-3xl opacity-50" />
-      <p class="text-xs text-ink-secondary font-medium">下載佇列與進度面板</p>
-      <p class="text-[11px] max-w-60 leading-relaxed">
-        批次下載佇列、並發控制與即時進度監控將於 Phase 4 完整啟用。
-      </p>
-    </main>
+    <!-- Downloads Progress Panel -->
+    <ProgressPanel v-else />
 
     <!-- Floating Toast -->
     <div

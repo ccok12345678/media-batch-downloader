@@ -1,5 +1,4 @@
 import type { ExtensionMessage, MessageResponse } from '../shared/types';
-import { recordRecentSubdir } from '../shared/storage';
 import { listScannableTabs, scanTabs } from './tab-scanner';
 import {
   bindDownloadIdToIntent,
@@ -7,6 +6,12 @@ import {
   registerPendingFilenameIntent,
   removePendingIntent,
 } from './filename-resolver';
+import {
+  controlDownloadQueue,
+  enqueueBatchDownload,
+  handleDownloadDelta,
+  reconcileQueueState,
+} from './download-manager';
 
 async function configureSidePanelBehavior(): Promise<void> {
   try {
@@ -23,6 +28,7 @@ chrome.runtime.onInstalled.addListener(() => {
 
 chrome.runtime.onStartup.addListener(() => {
   void configureSidePanelBehavior();
+  void reconcileQueueState();
 });
 
 chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
@@ -30,9 +36,13 @@ chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
   return true;
 });
 
+chrome.downloads.onChanged.addListener((delta) => {
+  void handleDownloadDelta(delta);
+});
+
 void configureSidePanelBehavior();
 
-async function initiateTrackedDownload(params: {
+async function initiateTrackedSingleDownload(params: {
   url: string;
   targetRelativePath?: string;
   conflictAction?: 'uniquify' | 'overwrite' | 'prompt';
@@ -90,7 +100,7 @@ async function handleMessage(message: ExtensionMessage): Promise<MessageResponse
 
     case 'DOWNLOAD_SINGLE': {
       const { url, filename, conflictAction = 'uniquify', saveAs = false } = message.payload;
-      const downloadId = await initiateTrackedDownload({
+      const downloadId = await initiateTrackedSingleDownload({
         url,
         targetRelativePath: filename,
         conflictAction,
@@ -104,28 +114,18 @@ async function handleMessage(message: ExtensionMessage): Promise<MessageResponse
       if (!items || items.length === 0) {
         return { ok: false, error: '沒有可下載的項目' };
       }
-      if (subdir && subdir.trim()) {
-        await recordRecentSubdir(subdir);
-      }
-      const startedIds: number[] = [];
-      const errors: string[] = [];
-      for (const item of items) {
-        try {
-          const id = await initiateTrackedDownload({
-            url: item.url,
-            targetRelativePath: item.targetRelativePath,
-            conflictAction: item.conflictAction,
-            saveAs: false,
-          });
-          startedIds.push(id);
-        } catch (err) {
-          errors.push(err instanceof Error ? err.message : String(err));
-        }
-      }
-      return {
-        ok: true,
-        data: { startedCount: startedIds.length, failedCount: errors.length, errors },
-      };
+      const result = await enqueueBatchDownload(items, subdir);
+      return { ok: true, data: result };
+    }
+
+    case 'CONTROL_DOWNLOAD': {
+      const state = await controlDownloadQueue(message.payload);
+      return { ok: true, data: state };
+    }
+
+    case 'GET_QUEUE_STATE': {
+      const state = await reconcileQueueState();
+      return { ok: true, data: state };
     }
 
     default:
