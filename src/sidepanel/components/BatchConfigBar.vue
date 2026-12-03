@@ -61,6 +61,71 @@ async function handleStartBatch(): Promise<void> {
       v-if="showConfigDrawer"
       class="px-3 py-2.5 border-b border-line-subtle bg-canvas/85 space-y-3 max-h-72 overflow-y-auto"
     >
+      <!-- Download Target Mode Switcher (Standard Chrome Downloads vs Local FS Access) -->
+      <div v-if="mediaStore.localFsSupported" class="space-y-1.5">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-[11px] font-medium text-ink-primary">下載寫入模式</span>
+          <div class="flex rounded bg-surface-1 p-0.5 border border-line-subtle text-[10px]">
+            <button
+              type="button"
+              class="px-2 py-0.5 rounded cursor-pointer transition-colors"
+              :class="
+                mediaStore.downloadMode === 'chrome'
+                  ? 'bg-surface-2 text-ink-primary font-medium'
+                  : 'text-ink-muted hover:text-ink-secondary'
+              "
+              @click="mediaStore.downloadMode = 'chrome'"
+            >
+              Chrome 下載目錄
+            </button>
+            <button
+              type="button"
+              class="px-2 py-0.5 rounded cursor-pointer transition-colors"
+              :class="
+                mediaStore.downloadMode === 'local_fs'
+                  ? 'bg-accent/20 text-accent font-medium'
+                  : 'text-ink-muted hover:text-ink-secondary'
+              "
+              @click="mediaStore.downloadMode = 'local_fs'"
+            >
+              任意本機資料夾
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-if="mediaStore.downloadMode === 'local_fs'"
+          class="rounded-md bg-surface-1 border border-accent/35 px-2.5 py-2 flex items-center justify-between gap-2"
+        >
+          <div class="min-w-0 flex-1">
+            <p class="text-[11px] font-mono text-ink-primary truncate m-0">
+              {{ mediaStore.localDirName ? `📁 ${mediaStore.localDirName}` : '尚未選擇本機資料夾' }}
+            </p>
+            <p class="text-[9px] text-ink-muted m-0">
+              進階模式：直接串流寫入指定本機目錄（不會顯示於 Chrome 下載管理員）
+            </p>
+          </div>
+          <div class="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              class="btn-secondary px-2 py-1 text-[10px]"
+              @click="mediaStore.chooseLocalDirectory()"
+            >
+              選擇目錄
+            </button>
+            <button
+              v-if="mediaStore.localDirName"
+              type="button"
+              class="btn-ghost p-1 text-[10px]"
+              title="清除本機目錄"
+              @click="mediaStore.clearLocalDirectory()"
+            >
+              <span class="i-lucide-x text-xs" />
+            </button>
+          </div>
+        </div>
+      </div>
+
       <!-- One-time Download Subdir Override -->
       <div class="space-y-1.5">
         <div class="flex items-center justify-between">
@@ -257,6 +322,19 @@ async function handleStartBatch(): Promise<void> {
           </p>
         </div>
       </div>
+    </div>
+
+    <!-- Local FS Streaming Progress Strip -->
+    <div
+      v-if="mediaStore.localFsProgress.active"
+      class="px-3 py-1.5 border-b border-line-subtle bg-accent/10 text-[10px] font-mono flex items-center justify-between gap-2"
+    >
+      <span class="text-accent truncate">
+        寫入本機：{{ mediaStore.localFsProgress.currentFile }}
+      </span>
+      <span class="shrink-0 text-ink-primary">
+        {{ mediaStore.localFsProgress.completed }}/{{ mediaStore.localFsProgress.total }}
+      </span>
     </div>
 
     <!-- Primary Fixed Bottom Bar -->

@@ -5,6 +5,7 @@ import type {
   DownloadLocationConfig,
   ExtensionMessage,
   FilterConfig,
+  FilterPreset,
   MediaItem,
   MediaType,
   MessageResponse,
@@ -21,11 +22,21 @@ import {
 import { buildBatchRenamePlan } from '@/shared/rename-engine';
 import {
   DEFAULT_USER_SETTINGS,
+  getFilterPresets,
   getLastScanResult,
   getRecentSubdirs,
   getUserSettings,
   recordRecentSubdir,
+  saveFilterPresets,
 } from '@/shared/storage';
+import {
+  clearDirectoryHandle,
+  ensureDirectoryPermission,
+  isFileSystemAccessSupported,
+  loadDirectoryHandle,
+  pickLocalDirectory,
+  streamUrlToLocalDirectory,
+} from '@/shared/fs-access';
 
 export async function sendRuntimeMessage<T>(message: ExtensionMessage): Promise<T> {
   const response = (await chrome.runtime.sendMessage(message)) as MessageResponse<T> | undefined;
@@ -66,6 +77,20 @@ export const useMediaStore = defineStore('media', () => {
   const renameConfig = ref<RenameConfig>(structuredClone(DEFAULT_USER_SETTINGS.defaultRename));
   const manualOverrides = ref<Record<string, string>>({});
   const recentSubdirs = ref<string[]>([]);
+  const filterPresets = ref<FilterPreset[]>([]);
+
+  // Phase 5: File System Access API local directory download mode
+  const downloadMode = ref<'chrome' | 'local_fs'>('chrome');
+  const localFsSupported = isFileSystemAccessSupported();
+  const localDirHandle = ref<FileSystemDirectoryHandle | null>(null);
+  const localDirName = computed(() => localDirHandle.value?.name ?? '');
+  const localFsProgress = ref<{
+    active: boolean;
+    completed: number;
+    failed: number;
+    total: number;
+    currentFile: string;
+  }>({ active: false, completed: 0, failed: 0, total: 0, currentFile: '' });
 
   const isStartingBatch = ref(false);
   const downloadingIds = ref<Set<string>>(new Set());
@@ -150,16 +175,65 @@ export const useMediaStore = defineStore('media', () => {
   }
 
   async function initPreferences(): Promise<void> {
-    const [settings, recents] = await Promise.all([getUserSettings(), getRecentSubdirs()]);
+    const [settings, recents, presets, savedHandle] = await Promise.all([
+      getUserSettings(),
+      getRecentSubdirs(),
+      getFilterPresets(),
+      loadDirectoryHandle().catch(() => null),
+    ]);
     globalDefaultLocation.value = structuredClone(settings.defaultLocation);
     locationConfig.value = structuredClone(settings.defaultLocation);
     renameConfig.value = structuredClone(settings.defaultRename);
     recentSubdirs.value = recents;
+    filterPresets.value = presets;
+    localDirHandle.value = savedHandle;
 
     if (settings.scanPreferences.defaultMinSize > 0) {
       filter.value.minWidth = settings.scanPreferences.defaultMinSize;
       filter.value.minHeight = settings.scanPreferences.defaultMinSize;
     }
+  }
+
+  async function saveCurrentAsPreset(name: string): Promise<void> {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const preset: FilterPreset = {
+      id: `preset_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: trimmed,
+      filter: {
+        ...structuredClone(filter.value),
+        tabIds: [],
+      },
+      createdAt: Date.now(),
+    };
+    const next = [preset, ...filterPresets.value].slice(0, 20);
+    filterPresets.value = next;
+    await saveFilterPresets(next);
+    showToast('ok', `已儲存篩選預設集「${trimmed}」`);
+  }
+
+  async function deleteFilterPreset(presetId: string): Promise<void> {
+    const next = filterPresets.value.filter((p) => p.id !== presetId);
+    filterPresets.value = next;
+    await saveFilterPresets(next);
+  }
+
+  async function chooseLocalDirectory(): Promise<void> {
+    try {
+      const handle = await pickLocalDirectory();
+      localDirHandle.value = handle;
+      downloadMode.value = 'local_fs';
+      showToast('ok', `已選擇本機資料夾：${handle.name}`);
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return;
+      showToast('error', `選擇資料夾失敗：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function clearLocalDirectory(): Promise<void> {
+    await clearDirectoryHandle();
+    localDirHandle.value = null;
+    downloadMode.value = 'chrome';
   }
 
   function resetLocationToGlobalDefault(): void {
@@ -433,6 +507,55 @@ export const useMediaStore = defineStore('media', () => {
 
     isStartingBatch.value = true;
     try {
+      if (downloadMode.value === 'local_fs') {
+        let dirHandle = localDirHandle.value;
+        if (!dirHandle) {
+          dirHandle = await pickLocalDirectory();
+          localDirHandle.value = dirHandle;
+        }
+        const granted = await ensureDirectoryPermission(dirHandle, true);
+        if (!granted) {
+          showToast('error', '未取得本機資料夾寫入權限');
+          return false;
+        }
+
+        const settings = await getUserSettings();
+        const limit = Math.max(1, Math.min(10, settings.concurrency || 3));
+        localFsProgress.value = {
+          active: true,
+          completed: 0,
+          failed: 0,
+          total: payloadItems.length,
+          currentFile: '',
+        };
+
+        let cursor = 0;
+        const worker = async (): Promise<void> => {
+          while (cursor < payloadItems.length) {
+            const current = payloadItems[cursor++];
+            localFsProgress.value.currentFile = current.targetRelativePath;
+            try {
+              await streamUrlToLocalDirectory(dirHandle!, current.targetRelativePath, current.url);
+              localFsProgress.value.completed++;
+            } catch (err) {
+              console.error('[local_fs] Download failed:', current.url, err);
+              localFsProgress.value.failed++;
+            }
+          }
+        };
+
+        await Promise.all(Array.from({ length: Math.min(limit, payloadItems.length) }, worker));
+        const { completed, failed } = localFsProgress.value;
+        localFsProgress.value.active = false;
+        showToast(
+          failed > 0 ? 'error' : 'ok',
+          failed > 0
+            ? `本機資料夾寫入完成：成功 ${completed}、失敗 ${failed}`
+            : `已將 ${completed} 個檔案寫入「${dirHandle.name}」`
+        );
+        return false; // Stay on scan panel in local_fs mode (does not use chrome.downloads queue)
+      }
+
       await sendRuntimeMessage({
         type: 'START_BATCH_DOWNLOAD',
         payload: {
@@ -446,6 +569,7 @@ export const useMediaStore = defineStore('media', () => {
       showToast('ok', `已排入 ${payloadItems.length} 個下載項目`);
       return true;
     } catch (err) {
+      localFsProgress.value.active = false;
       const msg = err instanceof Error ? err.message : String(err);
       showToast('error', `建立批次下載失敗：${msg}`);
       return false;
@@ -473,6 +597,12 @@ export const useMediaStore = defineStore('media', () => {
     renameConfig,
     manualOverrides,
     recentSubdirs,
+    filterPresets,
+    downloadMode,
+    localFsSupported,
+    localDirHandle,
+    localDirName,
+    localFsProgress,
     isStartingBatch,
     downloadingIds,
     statusToast,
@@ -492,6 +622,10 @@ export const useMediaStore = defineStore('media', () => {
     hasActiveFilter,
     showToast,
     initPreferences,
+    saveCurrentAsPreset,
+    deleteFilterPreset,
+    chooseLocalDirectory,
+    clearLocalDirectory,
     resetLocationToGlobalDefault,
     setManualOverride,
     clearManualOverrides,

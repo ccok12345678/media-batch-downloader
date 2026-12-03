@@ -70,6 +70,24 @@ describe('download-manager (concurrency, delta transitions, SW persistence)', ()
         sync: syncArea,
         local: localArea,
       },
+      tabs: {
+        get: vi.fn(async (tabId: number) => ({
+          id: tabId,
+          url: 'https://cdn.example.com/gallery',
+          title: 'Gallery',
+        })),
+      },
+      scripting: {
+        executeScript: vi.fn(async () => [
+          {
+            result: {
+              dataUrl: 'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
+              mime: 'image/jpeg',
+              size: 128,
+            },
+          },
+        ]),
+      },
       downloads: {
         download: vi.fn(async (opts: chrome.downloads.DownloadOptions) => {
           const id = ++nextDownloadId;
@@ -222,6 +240,42 @@ describe('download-manager (concurrency, delta transitions, SW persistence)', ()
     await controlDownloadQueue({ action: 'cancel', all: true });
     const cleared = await controlDownloadQueue({ action: 'clear_completed' });
     expect(cleared.tasks).toHaveLength(0);
+  });
+
+  it('supports retry_via_tab anti-hotlink fallback via page fetch', async () => {
+    const items: BatchDownloadItemInput[] = [
+      {
+        mediaId: 'm_protected',
+        url: 'https://cdn.example.com/protected/pic',
+        sourceTabId: 42,
+        targetRelativePath: 'Protected/pic',
+        conflictAction: 'uniquify',
+      },
+    ];
+    const { state } = await enqueueBatchDownload(items);
+    const taskId = state.tasks[0].taskId;
+    const dlId = state.tasks[0].chromeDownloadId as number;
+
+    // Simulate HTTP 403 SERVER_FORBIDDEN
+    downloadsDb.set(dlId, {
+      ...downloadsDb.get(dlId),
+      state: 'interrupted',
+      error: 'SERVER_FORBIDDEN',
+    });
+    await handleDownloadDelta({
+      id: dlId,
+      state: { previous: 'in_progress', current: 'interrupted' },
+      error: { current: 'SERVER_FORBIDDEN' },
+    });
+
+    const retried = await controlDownloadQueue({
+      action: 'retry_via_tab',
+      taskId,
+    });
+    const updatedTask = retried.tasks.find((t) => t.taskId === taskId);
+    expect(updatedTask?.status).toBe('downloading');
+    expect(updatedTask?.totalBytes).toBe(128);
+    expect(updatedTask?.chromeDownloadId).not.toBe(dlId);
   });
 
   it('formats badge count accurately including 99+ cap', () => {

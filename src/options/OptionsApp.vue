@@ -2,15 +2,20 @@
 import { onMounted, ref } from 'vue';
 import {
   DEFAULT_USER_SETTINGS,
+  getFilterPresets,
   getRecentSubdirs,
   getUserSettings,
+  saveFilterPresets,
   saveUserSettings,
   STORAGE_KEYS,
 } from '@/shared/storage';
-import type { UserSettings } from '@/shared/types';
+import { parseSettingsBundle, serializeSettingsBundle } from '@/shared/settings-io';
+import type { FilterPreset, UserSettings } from '@/shared/types';
 
 const settings = ref<UserSettings>(structuredClone(DEFAULT_USER_SETTINGS));
 const recentSubdirs = ref<string[]>([]);
+const filterPresets = ref<FilterPreset[]>([]);
+const importFileInputRef = ref<HTMLInputElement | null>(null);
 const notice = ref<{ type: 'ok' | 'error'; message: string } | null>(null);
 
 const PATH_TOKENS = ['{date}', '{domain}', '{tabTitle}', '{type}'];
@@ -20,12 +25,18 @@ function showNotice(type: 'ok' | 'error', message: string): void {
   notice.value = { type, message };
   window.setTimeout(() => {
     if (notice.value?.message === message) notice.value = null;
-  }, 2600);
+  }, 3000);
 }
 
 onMounted(async () => {
-  settings.value = await getUserSettings();
-  recentSubdirs.value = await getRecentSubdirs();
+  const [loadedSettings, loadedRecents, loadedPresets] = await Promise.all([
+    getUserSettings(),
+    getRecentSubdirs(),
+    getFilterPresets(),
+  ]);
+  settings.value = loadedSettings;
+  recentSubdirs.value = loadedRecents;
+  filterPresets.value = loadedPresets;
 });
 
 function appendSubdirToken(token: string): void {
@@ -66,6 +77,57 @@ async function handleClearRecents(): Promise<void> {
   recentSubdirs.value = [];
   showNotice('ok', '已清除最近使用路徑紀錄。');
 }
+
+async function handleDeletePreset(presetId: string): Promise<void> {
+  const next = filterPresets.value.filter((p) => p.id !== presetId);
+  filterPresets.value = next;
+  await saveFilterPresets(next);
+  showNotice('ok', '已刪除篩選預設集。');
+}
+
+function handleExportJson(): void {
+  const json = serializeSettingsBundle({
+    settings: settings.value,
+    filterPresets: filterPresets.value,
+    recentSubdirs: recentSubdirs.value,
+  });
+  const blob = new Blob([json], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `media-batch-downloader-settings-${new Date().toISOString().slice(0, 10)}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+  showNotice('ok', '已匯出 JSON 設定檔。');
+}
+
+function triggerImport(): void {
+  importFileInputRef.value?.click();
+}
+
+async function handleImportFile(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+
+  try {
+    const text = await file.text();
+    const bundle = parseSettingsBundle(text);
+    settings.value = bundle.settings;
+    filterPresets.value = bundle.filterPresets;
+    recentSubdirs.value = bundle.recentSubdirs;
+
+    await Promise.all([
+      saveUserSettings(bundle.settings),
+      saveFilterPresets(bundle.filterPresets),
+      chrome.storage.local.set({ [STORAGE_KEYS.RECENT_SUBDIRS]: bundle.recentSubdirs }),
+    ]);
+    showNotice('ok', `已成功匯入設定與 ${bundle.filterPresets.length} 組篩選預設集。`);
+  } catch (err) {
+    showNotice('error', `匯入失敗：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
 </script>
 
 <template>
@@ -89,6 +151,7 @@ async function handleClearRecents(): Promise<void> {
 
       <div
         v-if="notice"
+        role="status"
         class="rounded-md px-3 py-2 text-xs border"
         :class="
           notice.type === 'ok'
@@ -273,6 +336,73 @@ async function handleClearRecents(): Promise<void> {
               class="input-field w-20 py-1 font-mono"
             />
           </label>
+        </div>
+      </section>
+
+      <!-- Saved Filter Presets -->
+      <section class="panel-card p-4 space-y-3">
+        <div class="flex items-center justify-between">
+          <h2 class="text-sm font-semibold m-0">已儲存的篩選預設集 ({{ filterPresets.length }})</h2>
+          <span class="text-[11px] text-ink-muted">可在側邊欄篩選列新增或一鍵套用</span>
+        </div>
+
+        <p v-if="filterPresets.length === 0" class="text-xs text-ink-muted m-0">
+          目前尚未儲存任何自訂篩選預設集。
+        </p>
+
+        <ul v-else class="space-y-1.5 m-0 p-0 list-none">
+          <li
+            v-for="preset in filterPresets"
+            :key="preset.id"
+            class="rounded-md bg-canvas border border-line-subtle px-3 py-2 flex items-center justify-between gap-2"
+          >
+            <div class="min-w-0">
+              <p class="text-xs font-medium text-ink-primary m-0 truncate">{{ preset.name }}</p>
+              <p class="text-[10px] font-mono text-ink-muted m-0 mt-0.5 truncate">
+                類型: {{ preset.filter.mediaTypes.join(',') }}
+                <template v-if="preset.filter.extensions.length > 0">
+                  · 格式: {{ preset.filter.extensions.join(',') }}
+                </template>
+                <template v-if="preset.filter.minWidth">
+                  · W≥{{ preset.filter.minWidth }}
+                </template>
+              </p>
+            </div>
+            <button
+              type="button"
+              class="btn-ghost text-danger text-xs px-2 py-1"
+              @click="handleDeletePreset(preset.id)"
+            >
+              刪除
+            </button>
+          </li>
+        </ul>
+      </section>
+
+      <!-- Settings Import / Export -->
+      <section class="panel-card p-4 space-y-3">
+        <div>
+          <h2 class="text-sm font-semibold m-0">設定匯出與匯入（JSON）</h2>
+          <p class="text-xs text-ink-muted mt-1 m-0">
+            備份或還原所有全域設定、篩選預設集與最近下載路徑紀錄。
+          </p>
+        </div>
+        <div class="flex items-center gap-2">
+          <button type="button" class="btn-secondary" @click="handleExportJson">
+            <span class="i-lucide-download text-xs" />
+            <span>匯出 JSON 設定檔</span>
+          </button>
+          <button type="button" class="btn-secondary" @click="triggerImport">
+            <span class="i-lucide-upload text-xs" />
+            <span>匯入 JSON 設定檔</span>
+          </button>
+          <input
+            ref="importFileInputRef"
+            type="file"
+            accept="application/json,.json"
+            class="hidden"
+            @change="handleImportFile"
+          />
         </div>
       </section>
     </div>

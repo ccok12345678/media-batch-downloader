@@ -253,6 +253,17 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
             </button>
 
             <button
+              v-if="task.status === 'failed' && typeof task.sourceTabId === 'number'"
+              type="button"
+              class="btn-secondary px-1.5 py-0.5 text-[10px] text-warn border-warn/40"
+              title="若因防盜鏈 (403/Referer) 失敗，改由原分頁環境 fetch 轉存"
+              @click="downloadStore.sendControl({ action: 'retry_via_tab', taskId: task.taskId })"
+            >
+              <span class="i-lucide-shield-check text-xs" />
+              <span>分頁重試</span>
+            </button>
+
+            <button
               v-if="task.status === 'failed' || task.status === 'cancelled'"
               type="button"
               class="btn-secondary px-1.5 py-0.5 text-[10px]"

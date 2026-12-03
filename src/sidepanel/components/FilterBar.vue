@@ -6,6 +6,37 @@ import type { MediaType } from '@/shared/types';
 const mediaStore = useMediaStore();
 const expanded = ref(false);
 const showExclude = ref(false);
+const showSavePreset = ref(false);
+const presetNameInput = ref('');
+
+async function handleSavePreset(): Promise<void> {
+  if (!presetNameInput.value.trim()) return;
+  await mediaStore.saveCurrentAsPreset(presetNameInput.value);
+  presetNameInput.value = '';
+  showSavePreset.value = false;
+}
+
+function handleApplyPreset(event: Event): void {
+  const val = (event.target as HTMLSelectElement).value;
+  if (!val) return;
+  if (val === '__builtin_hd_images__') {
+    mediaStore.resetFilters();
+    mediaStore.filter.mediaTypes = ['image'];
+    mediaStore.filter.minWidth = 400;
+    mediaStore.filter.minHeight = 400;
+    return;
+  }
+  if (val === '__builtin_videos__') {
+    mediaStore.resetFilters();
+    mediaStore.filter.mediaTypes = ['video'];
+    mediaStore.filter.hideRestricted = true;
+    return;
+  }
+  const found = mediaStore.filterPresets.find((p) => p.id === val);
+  if (found) {
+    mediaStore.applyFilterConfig(found.filter);
+  }
+}
 
 // Local debounced text refs (150ms)
 const filenameIncludeInput = ref(mediaStore.filter.filenameInclude);
@@ -357,6 +388,46 @@ function quickSelectDomain(event: Event): void {
             placeholder="0"
             class="w-13 rounded bg-surface-1 border border-line-subtle px-1.5 py-0.5 text-[10px] text-ink-primary"
           />
+        </div>
+      </div>
+
+      <!-- Filter Presets Row -->
+      <div class="pt-2 border-t border-line-subtle/60 space-y-1.5">
+        <div class="flex items-center gap-1.5">
+          <select
+            class="input-field py-1 text-[11px] flex-1"
+            value=""
+            aria-label="套用篩選預設集"
+            @change="handleApplyPreset"
+          >
+            <option value="">套用篩選預設集…</option>
+            <option value="__builtin_hd_images__">★ 內建：高解析度圖片 (≥400px)</option>
+            <option value="__builtin_videos__">★ 內建：可下載影片</option>
+            <option v-for="preset in mediaStore.filterPresets" :key="preset.id" :value="preset.id">
+              {{ preset.name }}
+            </option>
+          </select>
+          <button
+            type="button"
+            class="btn-secondary px-2 py-1 text-[10px] shrink-0"
+            @click="showSavePreset = !showSavePreset"
+          >
+            <span class="i-lucide-bookmark-plus text-xs" />
+            <span>儲存預設</span>
+          </button>
+        </div>
+
+        <div v-if="showSavePreset" class="flex items-center gap-1.5">
+          <input
+            v-model="presetNameInput"
+            type="text"
+            class="input-field py-1 flex-1"
+            placeholder="輸入預設集名稱，例如：高畫質 JPG"
+            @keydown.enter="handleSavePreset"
+          />
+          <button type="button" class="btn-primary py-1 px-2.5 text-[10px]" @click="handleSavePreset">
+            儲存
+          </button>
         </div>
       </div>
     </div>

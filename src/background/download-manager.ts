@@ -13,7 +13,9 @@ import {
   bindDownloadIdToIntent,
   registerPendingFilenameIntent,
   removePendingIntent,
+  resolveFinalRelativePath,
 } from './filename-resolver';
+import { checkTabScannable } from '../shared/url-utils';
 
 // In-flight serialization guard for a single SW awake cycle (all durable state lives in chrome.storage.session)
 let queueOpChain: Promise<unknown> = Promise.resolve();
@@ -409,6 +411,89 @@ export async function controlDownloadQueue(payload: {
       }
       await saveDownloadQueueState(state);
       return pumpQueueUnlocked(state);
+    }
+
+    if (action === 'retry_via_tab' && taskId) {
+      const task = state.tasks.find((t) => t.taskId === taskId);
+      if (!task) return state;
+      if (typeof task.sourceTabId !== 'number') {
+        task.error = '缺少來源分頁資訊，無法使用分頁環境重試';
+        await saveDownloadQueueState(state);
+        return state;
+      }
+
+      try {
+        const tab = await chrome.tabs.get(task.sourceTabId);
+        const check = checkTabScannable(tab.url);
+        if (!check.scannable) {
+          throw new Error(check.reason || '來源分頁無法注入腳本');
+        }
+
+        task.status = 'downloading';
+        task.error = undefined;
+        task.bytesReceived = 0;
+        task.totalBytes = 0;
+        await saveDownloadQueueState(state);
+
+        const [injection] = await chrome.scripting.executeScript({
+          target: { tabId: task.sourceTabId },
+          func: async (targetUrl: string) => {
+            const resp = await fetch(targetUrl, { credentials: 'include' });
+            if (!resp.ok) {
+              throw new Error(`Page fetch HTTP ${resp.status}`);
+            }
+            const blob = await resp.blob();
+            if (blob.size > 25 * 1024 * 1024) {
+              throw new Error('檔案超過 25MB，無法透過分頁記憶體中轉下載');
+            }
+            const dataUrl = await new Promise<string>((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onload = () => resolve(String(reader.result));
+              reader.onerror = () => reject(new Error('讀取 Blob 失敗'));
+              reader.readAsDataURL(blob);
+            });
+            return { dataUrl, mime: blob.type, size: blob.size };
+          },
+          args: [task.url],
+        });
+
+        const payloadData = injection?.result as
+          | { dataUrl: string; mime: string; size: number }
+          | undefined;
+        if (!payloadData?.dataUrl) {
+          throw new Error('分頁擷取未回傳有效檔案資料');
+        }
+
+        const resolvedPath = resolveFinalRelativePath(task.targetRelativePath, payloadData.mime);
+        const intentId = await registerPendingFilenameIntent({
+          url: payloadData.dataUrl,
+          targetRelativePath: resolvedPath,
+          conflictAction: task.conflictAction,
+        });
+
+        try {
+          const downloadId = await chrome.downloads.download({
+            url: payloadData.dataUrl,
+            filename: resolvedPath,
+            conflictAction: task.conflictAction,
+            saveAs: false,
+          });
+          task.chromeDownloadId = downloadId;
+          task.totalBytes = payloadData.size;
+          state.downloadIdMap[downloadId] = task.taskId;
+          await bindDownloadIdToIntent(intentId, downloadId);
+        } catch (dlErr) {
+          await removePendingIntent(intentId);
+          throw dlErr;
+        }
+      } catch (err) {
+        task.status = 'failed';
+        task.error = `分頁重試失敗：${err instanceof Error ? err.message : String(err)}`;
+      }
+
+      await saveDownloadQueueState(state);
+      await updateActionBadge(state.tasks);
+      return state;
     }
 
     return state;
