@@ -1,0 +1,138 @@
+import type { ConflictAction } from '../shared/types';
+import { extFromMime, extractFilenameAndExt } from '../shared/url-utils';
+import { sanitizeFilenameWithExt, sanitizeRelativeSubdir } from '../shared/rename-engine';
+
+const PENDING_INTENTS_KEY = 'pendingFilenameIntents';
+const INTENT_TTL_MS = 5 * 60 * 1000;
+
+export interface PendingFilenameIntent {
+  id: string;
+  url: string;
+  targetRelativePath: string;
+  conflictAction: ConflictAction;
+  chromeDownloadId?: number;
+  createdAt: number;
+}
+
+async function readPendingIntents(): Promise<PendingFilenameIntent[]> {
+  try {
+    const data = await chrome.storage.session.get(PENDING_INTENTS_KEY);
+    const list = data[PENDING_INTENTS_KEY];
+    if (!Array.isArray(list)) return [];
+    const now = Date.now();
+    return (list as PendingFilenameIntent[]).filter((i) => now - i.createdAt < INTENT_TTL_MS);
+  } catch {
+    return [];
+  }
+}
+
+async function writePendingIntents(intents: PendingFilenameIntent[]): Promise<void> {
+  await chrome.storage.session.set({
+    [PENDING_INTENTS_KEY]: intents,
+  });
+}
+
+export async function registerPendingFilenameIntent(
+  intent: Omit<PendingFilenameIntent, 'id' | 'createdAt'>
+): Promise<string> {
+  const id = `intent_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const current = await readPendingIntents();
+  current.push({
+    ...intent,
+    id,
+    createdAt: Date.now(),
+  });
+  await writePendingIntents(current);
+  return id;
+}
+
+export async function bindDownloadIdToIntent(
+  intentId: string,
+  chromeDownloadId: number
+): Promise<void> {
+  const current = await readPendingIntents();
+  const target = current.find((i) => i.id === intentId);
+  if (target) {
+    target.chromeDownloadId = chromeDownloadId;
+    await writePendingIntents(current);
+  }
+}
+
+export async function removePendingIntent(intentId: string): Promise<void> {
+  const current = await readPendingIntents();
+  const filtered = current.filter((i) => i.id !== intentId);
+  await writePendingIntents(filtered);
+}
+
+export function resolveFinalRelativePath(
+  targetRelativePath: string,
+  mime?: string,
+  browserSuggestedFilename?: string
+): string {
+  const normalized = targetRelativePath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const parts = normalized.split('/');
+  const rawFile = parts.pop() || 'media';
+  const rawSubdir = parts.join('/');
+  const safeSubdir = sanitizeRelativeSubdir(rawSubdir);
+
+  const dotIdx = rawFile.lastIndexOf('.');
+  const hasKnownExt =
+    dotIdx > 0 &&
+    dotIdx < rawFile.length - 1 &&
+    /^[a-z0-9]{1,8}$/i.test(rawFile.slice(dotIdx + 1));
+
+  if (hasKnownExt) {
+    const stem = rawFile.slice(0, dotIdx);
+    const ext = rawFile.slice(dotIdx + 1);
+    const safeFile = sanitizeFilenameWithExt(stem, ext);
+    return safeSubdir ? `${safeSubdir}/${safeFile}` : safeFile;
+  }
+
+  // Dynamically complete missing extension from response MIME or Chrome's suggested filename
+  let inferredExt = extFromMime(mime);
+  if (!inferredExt && browserSuggestedFilename) {
+    const fromBrowser = extractFilenameAndExt(browserSuggestedFilename);
+    inferredExt = fromBrowser.ext;
+  }
+
+  const safeFile = sanitizeFilenameWithExt(rawFile, inferredExt);
+  return safeSubdir ? `${safeSubdir}/${safeFile}` : safeFile;
+}
+
+export async function handleDeterminingFilename(
+  downloadItem: chrome.downloads.DownloadItem,
+  suggest: (suggestion?: chrome.downloads.FilenameSuggestion) => void
+): Promise<void> {
+  try {
+    const intents = await readPendingIntents();
+    const matchIndex = intents.findIndex(
+      (i) =>
+        i.chromeDownloadId === downloadItem.id ||
+        (i.chromeDownloadId === undefined &&
+          (i.url === downloadItem.url || i.url === downloadItem.finalUrl))
+    );
+
+    if (matchIndex === -1) {
+      suggest();
+      return;
+    }
+
+    const intent = intents[matchIndex];
+    intents.splice(matchIndex, 1);
+    await writePendingIntents(intents);
+
+    const finalPath = resolveFinalRelativePath(
+      intent.targetRelativePath,
+      downloadItem.mime,
+      downloadItem.filename
+    );
+
+    suggest({
+      filename: finalPath,
+      conflictAction: intent.conflictAction,
+    });
+  } catch (err) {
+    console.error('[filename-resolver] Error determining filename:', err);
+    suggest();
+  }
+}

@@ -248,22 +248,33 @@ function handleCardClick(item: MediaItem, event: MouseEvent): void {
                   <span class="text-[10px] font-mono text-ink-muted truncate" :title="item.domain">
                     {{ item.domain }}
                   </span>
-                  <button
-                    type="button"
-                    class="btn-secondary px-1.5 py-0.5 text-[10px] shrink-0"
-                    :disabled="item.restricted || mediaStore.downloadingIds.has(item.id)"
-                    title="立即下載此檔案"
-                    @click.stop="mediaStore.downloadSingleItem(item)"
-                  >
-                    <span
-                      class="text-xs"
-                      :class="
-                        mediaStore.downloadingIds.has(item.id)
-                          ? 'i-lucide-loader-2 animate-spin'
-                          : 'i-lucide-arrow-down-to-line'
-                      "
-                    />
-                  </button>
+                  <div class="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      class="btn-ghost px-1 py-0.5 text-[10px]"
+                      :disabled="item.restricted || mediaStore.downloadingIds.has(item.id)"
+                      title="另存新檔（詢問儲存位置）"
+                      @click.stop="mediaStore.downloadSingleItem(item, true)"
+                    >
+                      <span class="i-lucide-folder-input text-xs" />
+                    </button>
+                    <button
+                      type="button"
+                      class="btn-secondary px-1.5 py-0.5 text-[10px]"
+                      :disabled="item.restricted || mediaStore.downloadingIds.has(item.id)"
+                      title="立即下載此檔案"
+                      @click.stop="mediaStore.downloadSingleItem(item, false)"
+                    >
+                      <span
+                        class="text-xs"
+                        :class="
+                          mediaStore.downloadingIds.has(item.id)
+                            ? 'i-lucide-loader-2 animate-spin'
+                            : 'i-lucide-arrow-down-to-line'
+                        "
+                      />
+                    </button>
+                  </div>
                 </div>
               </div>
             </article>

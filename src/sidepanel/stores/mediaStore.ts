@@ -1,11 +1,14 @@
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 import type {
+  BatchDownloadItemInput,
+  DownloadLocationConfig,
   ExtensionMessage,
   FilterConfig,
   MediaItem,
   MediaType,
   MessageResponse,
+  RenameConfig,
   ScannableTab,
   ScanTabsResult,
 } from '@/shared/types';
@@ -15,7 +18,14 @@ import {
   createDefaultFilterConfig,
   filterMediaItems,
 } from '@/shared/filter-engine';
-import { getLastScanResult, getUserSettings } from '@/shared/storage';
+import { buildBatchRenamePlan } from '@/shared/rename-engine';
+import {
+  DEFAULT_USER_SETTINGS,
+  getLastScanResult,
+  getRecentSubdirs,
+  getUserSettings,
+  recordRecentSubdir,
+} from '@/shared/storage';
 
 export async function sendRuntimeMessage<T>(message: ExtensionMessage): Promise<T> {
   const response = (await chrome.runtime.sendMessage(message)) as MessageResponse<T> | undefined;
@@ -46,6 +56,18 @@ export const useMediaStore = defineStore('media', () => {
   const selectedMediaIds = ref<Set<string>>(new Set());
   const lastInteractedId = ref<string | null>(null);
 
+  // Batch location & rename config (per-session override, never mutates global defaults)
+  const globalDefaultLocation = ref<DownloadLocationConfig>(
+    structuredClone(DEFAULT_USER_SETTINGS.defaultLocation)
+  );
+  const locationConfig = ref<DownloadLocationConfig>(
+    structuredClone(DEFAULT_USER_SETTINGS.defaultLocation)
+  );
+  const renameConfig = ref<RenameConfig>(structuredClone(DEFAULT_USER_SETTINGS.defaultRename));
+  const manualOverrides = ref<Record<string, string>>({});
+  const recentSubdirs = ref<string[]>([]);
+
+  const isStartingBatch = ref(false);
   const downloadingIds = ref<Set<string>>(new Set());
   const statusToast = ref<{ type: 'ok' | 'error'; message: string } | null>(null);
 
@@ -83,6 +105,25 @@ export const useMediaStore = defineStore('media', () => {
     filteredItems.value.filter((item) => selectedMediaIds.value.has(item.id) && !item.restricted)
   );
 
+  // Items targeted for batch preview/download: selectedItems if any, otherwise all non-restricted filtered items
+  const batchTargetItems = computed(() => {
+    if (selectedItems.value.length > 0) return selectedItems.value;
+    return filteredItems.value.filter((item) => !item.restricted);
+  });
+
+  const renamePlan = computed(() =>
+    buildBatchRenamePlan(
+      batchTargetItems.value,
+      renameConfig.value,
+      locationConfig.value,
+      manualOverrides.value
+    )
+  );
+
+  const isSubdirOverridden = computed(
+    () => locationConfig.value.subdir.trim() !== globalDefaultLocation.value.subdir.trim()
+  );
+
   const hasActiveFilter = computed(() => {
     const f = filter.value;
     return (
@@ -109,11 +150,35 @@ export const useMediaStore = defineStore('media', () => {
   }
 
   async function initPreferences(): Promise<void> {
-    const settings = await getUserSettings();
+    const [settings, recents] = await Promise.all([getUserSettings(), getRecentSubdirs()]);
+    globalDefaultLocation.value = structuredClone(settings.defaultLocation);
+    locationConfig.value = structuredClone(settings.defaultLocation);
+    renameConfig.value = structuredClone(settings.defaultRename);
+    recentSubdirs.value = recents;
+
     if (settings.scanPreferences.defaultMinSize > 0) {
       filter.value.minWidth = settings.scanPreferences.defaultMinSize;
       filter.value.minHeight = settings.scanPreferences.defaultMinSize;
     }
+  }
+
+  function resetLocationToGlobalDefault(): void {
+    locationConfig.value = structuredClone(globalDefaultLocation.value);
+  }
+
+  function setManualOverride(mediaId: string, filename: string): void {
+    const trimmed = filename.trim();
+    const next = { ...manualOverrides.value };
+    if (!trimmed) {
+      delete next[mediaId];
+    } else {
+      next[mediaId] = trimmed;
+    }
+    manualOverrides.value = next;
+  }
+
+  function clearManualOverrides(): void {
+    manualOverrides.value = {};
   }
 
   async function loadCachedScan(): Promise<void> {
@@ -135,7 +200,6 @@ export const useMediaStore = defineStore('media', () => {
       });
       tabs.value = list;
 
-      // Clean up selectedTabIds to only include still-open scannable tabs
       const validIds = new Set(list.filter((t) => t.scannable).map((t) => t.id));
       const preserved = selectedTabIds.value.filter((id) => validIds.has(id));
       if (preserved.length === 0) {
@@ -196,10 +260,8 @@ export const useMediaStore = defineStore('media', () => {
       skippedTabs.value = result.skippedTabs;
       lastScannedAt.value = result.scannedAt;
 
-      // Reset tab filter if previously selected tab is no longer in scan
       filter.value.tabIds = filter.value.tabIds.filter((id) => result.scannedTabIds.includes(id));
 
-      // Keep selection only for still-present IDs
       const presentIds = new Set(result.items.map((i) => i.id));
       const keptSelection = new Set<string>();
       for (const id of selectedMediaIds.value) {
@@ -219,7 +281,6 @@ export const useMediaStore = defineStore('media', () => {
     await scanTargetTabs(undefined);
   }
 
-  // Filter mutators
   function setMediaTypes(types: MediaType[]): void {
     filter.value.mediaTypes = types;
   }
@@ -249,7 +310,6 @@ export const useMediaStore = defineStore('media', () => {
     filter.value = createDefaultFilterConfig();
   }
 
-  // Media item selection (with Shift range support)
   function toggleMediaSelection(itemId: string, shiftKey = false): void {
     const list = filteredItems.value;
     const targetItem = list.find((i) => i.id === itemId);
@@ -317,17 +377,28 @@ export const useMediaStore = defineStore('media', () => {
     downloadingIds.value = next;
 
     try {
-      const filename = item.ext ? `${item.originalFilename}.${item.ext}` : undefined;
+      const singlePlan = buildBatchRenamePlan(
+        [item],
+        renameConfig.value,
+        locationConfig.value,
+        manualOverrides.value
+      );
+      const targetPath = singlePlan.entries[0]?.targetRelativePath;
+
       await sendRuntimeMessage<{ downloadId: number }>({
         type: 'DOWNLOAD_SINGLE',
         payload: {
           url: item.url,
-          filename,
+          filename: targetPath,
+          conflictAction: locationConfig.value.conflictAction,
           saveAs,
           sourceTabId: item.sourceTabIds[0],
         },
       });
-      showToast('ok', `已開始下載 ${item.originalFilename}${item.ext ? '.' + item.ext : ''}`);
+      if (locationConfig.value.subdir.trim()) {
+        recentSubdirs.value = await recordRecentSubdir(locationConfig.value.subdir);
+      }
+      showToast('ok', `已開始下載 ${singlePlan.entries[0]?.targetFilename || item.originalFilename}`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       showToast('error', `下載失敗：${msg}`);
@@ -335,6 +406,51 @@ export const useMediaStore = defineStore('media', () => {
       const done = new Set(downloadingIds.value);
       done.delete(item.id);
       downloadingIds.value = done;
+    }
+  }
+
+  async function startBatchDownload(): Promise<boolean> {
+    const targets = selectedItems.value;
+    if (targets.length === 0) {
+      showToast('error', '請先勾選至少一個要下載的媒體項目');
+      return false;
+    }
+
+    const plan = buildBatchRenamePlan(
+      targets,
+      renameConfig.value,
+      locationConfig.value,
+      manualOverrides.value
+    );
+
+    const payloadItems: BatchDownloadItemInput[] = targets.map((item, idx) => ({
+      mediaId: item.id,
+      url: item.url,
+      sourceTabId: item.sourceTabIds[0],
+      targetRelativePath: plan.entries[idx].targetRelativePath,
+      conflictAction: locationConfig.value.conflictAction,
+    }));
+
+    isStartingBatch.value = true;
+    try {
+      await sendRuntimeMessage({
+        type: 'START_BATCH_DOWNLOAD',
+        payload: {
+          items: payloadItems,
+          subdir: locationConfig.value.subdir,
+        },
+      });
+      if (locationConfig.value.subdir.trim()) {
+        recentSubdirs.value = await recordRecentSubdir(locationConfig.value.subdir);
+      }
+      showToast('ok', `已排入 ${payloadItems.length} 個下載項目`);
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast('error', `建立批次下載失敗：${msg}`);
+      return false;
+    } finally {
+      isStartingBatch.value = false;
     }
   }
 
@@ -352,6 +468,12 @@ export const useMediaStore = defineStore('media', () => {
     filter,
     viewMode,
     selectedMediaIds,
+    globalDefaultLocation,
+    locationConfig,
+    renameConfig,
+    manualOverrides,
+    recentSubdirs,
+    isStartingBatch,
     downloadingIds,
     statusToast,
     filteredItems,
@@ -364,9 +486,15 @@ export const useMediaStore = defineStore('media', () => {
     scannableTabs,
     scannedTabLookup,
     selectedItems,
+    batchTargetItems,
+    renamePlan,
+    isSubdirOverridden,
     hasActiveFilter,
     showToast,
     initPreferences,
+    resetLocationToGlobalDefault,
+    setManualOverride,
+    clearManualOverrides,
     loadCachedScan,
     refreshTabs,
     toggleSelectedTab,
@@ -385,5 +513,6 @@ export const useMediaStore = defineStore('media', () => {
     clearSelection,
     invertFilteredSelection,
     downloadSingleItem,
+    startBatchDownload,
   };
 });

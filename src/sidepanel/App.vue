@@ -4,6 +4,7 @@ import { useMediaStore } from './stores/mediaStore';
 import TabSelector from './components/TabSelector.vue';
 import FilterBar from './components/FilterBar.vue';
 import MediaGrid from './components/MediaGrid.vue';
+import BatchConfigBar from './components/BatchConfigBar.vue';
 
 const mediaStore = useMediaStore();
 const activeView = ref<'scan' | 'downloads'>('scan');
@@ -109,6 +110,7 @@ onMounted(async () => {
       </div>
 
       <MediaGrid />
+      <BatchConfigBar @batch-started="activeView = 'downloads'" />
     </main>
 
     <!-- Downloads Tab Placeholder (Expanded in Phase 4) -->

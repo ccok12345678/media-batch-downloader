@@ -1,5 +1,12 @@
 import type { ExtensionMessage, MessageResponse } from '../shared/types';
+import { recordRecentSubdir } from '../shared/storage';
 import { listScannableTabs, scanTabs } from './tab-scanner';
+import {
+  bindDownloadIdToIntent,
+  handleDeterminingFilename,
+  registerPendingFilenameIntent,
+  removePendingIntent,
+} from './filename-resolver';
 
 async function configureSidePanelBehavior(): Promise<void> {
   try {
@@ -9,7 +16,7 @@ async function configureSidePanelBehavior(): Promise<void> {
   }
 }
 
-// Register all top-level listeners synchronously
+// Register ALL top-level listeners synchronously
 chrome.runtime.onInstalled.addListener(() => {
   void configureSidePanelBehavior();
 });
@@ -18,8 +25,52 @@ chrome.runtime.onStartup.addListener(() => {
   void configureSidePanelBehavior();
 });
 
-// Ensure behavior is configured immediately when SW wakes up
+chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
+  void handleDeterminingFilename(downloadItem, suggest);
+  return true;
+});
+
 void configureSidePanelBehavior();
+
+async function initiateTrackedDownload(params: {
+  url: string;
+  targetRelativePath?: string;
+  conflictAction?: 'uniquify' | 'overwrite' | 'prompt';
+  saveAs?: boolean;
+}): Promise<number> {
+  const conflictAction = params.conflictAction ?? 'uniquify';
+  let intentId: string | null = null;
+
+  if (params.targetRelativePath) {
+    intentId = await registerPendingFilenameIntent({
+      url: params.url,
+      targetRelativePath: params.targetRelativePath,
+      conflictAction,
+    });
+  }
+
+  try {
+    const options: chrome.downloads.DownloadOptions = {
+      url: params.url,
+      conflictAction,
+      saveAs: Boolean(params.saveAs),
+    };
+    if (params.targetRelativePath) {
+      options.filename = params.targetRelativePath;
+    }
+
+    const downloadId = await chrome.downloads.download(options);
+    if (intentId) {
+      await bindDownloadIdToIntent(intentId, downloadId);
+    }
+    return downloadId;
+  } catch (err) {
+    if (intentId) {
+      await removePendingIntent(intentId);
+    }
+    throw err;
+  }
+}
 
 async function handleMessage(message: ExtensionMessage): Promise<MessageResponse> {
   switch (message.type) {
@@ -39,16 +90,42 @@ async function handleMessage(message: ExtensionMessage): Promise<MessageResponse
 
     case 'DOWNLOAD_SINGLE': {
       const { url, filename, conflictAction = 'uniquify', saveAs = false } = message.payload;
-      const downloadOptions: chrome.downloads.DownloadOptions = {
+      const downloadId = await initiateTrackedDownload({
         url,
+        targetRelativePath: filename,
         conflictAction,
         saveAs,
-      };
-      if (filename) {
-        downloadOptions.filename = filename;
-      }
-      const downloadId = await chrome.downloads.download(downloadOptions);
+      });
       return { ok: true, data: { downloadId } };
+    }
+
+    case 'START_BATCH_DOWNLOAD': {
+      const { items, subdir } = message.payload;
+      if (!items || items.length === 0) {
+        return { ok: false, error: '沒有可下載的項目' };
+      }
+      if (subdir && subdir.trim()) {
+        await recordRecentSubdir(subdir);
+      }
+      const startedIds: number[] = [];
+      const errors: string[] = [];
+      for (const item of items) {
+        try {
+          const id = await initiateTrackedDownload({
+            url: item.url,
+            targetRelativePath: item.targetRelativePath,
+            conflictAction: item.conflictAction,
+            saveAs: false,
+          });
+          startedIds.push(id);
+        } catch (err) {
+          errors.push(err instanceof Error ? err.message : String(err));
+        }
+      }
+      return {
+        ok: true,
+        data: { startedCount: startedIds.length, failedCount: errors.length, errors },
+      };
     }
 
     default:
