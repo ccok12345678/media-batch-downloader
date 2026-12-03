@@ -2,14 +2,22 @@ import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 import type {
   ExtensionMessage,
+  FilterConfig,
   MediaItem,
+  MediaType,
   MessageResponse,
   ScannableTab,
   ScanTabsResult,
 } from '@/shared/types';
-import { getLastScanResult } from '@/shared/storage';
+import {
+  computeDomainCounts,
+  computeExtensionCounts,
+  createDefaultFilterConfig,
+  filterMediaItems,
+} from '@/shared/filter-engine';
+import { getLastScanResult, getUserSettings } from '@/shared/storage';
 
-async function sendRuntimeMessage<T>(message: ExtensionMessage): Promise<T> {
+export async function sendRuntimeMessage<T>(message: ExtensionMessage): Promise<T> {
   const response = (await chrome.runtime.sendMessage(message)) as MessageResponse<T> | undefined;
   if (!response) {
     throw new Error('擴充功能背景服務未回應，請稍後重試');
@@ -23,17 +31,73 @@ async function sendRuntimeMessage<T>(message: ExtensionMessage): Promise<T> {
 export const useMediaStore = defineStore('media', () => {
   const items = ref<MediaItem[]>([]);
   const tabs = ref<ScannableTab[]>([]);
+  const scanMode = ref<'current' | 'multi'>('current');
+  const allWindows = ref(false);
+  const selectedTabIds = ref<number[]>([]);
+
   const scannedTabIds = ref<number[]>([]);
   const skippedTabs = ref<Array<{ tabId: number; title: string; reason: string }>>([]);
   const isScanning = ref(false);
   const scanError = ref<string | null>(null);
   const lastScannedAt = ref<number | null>(null);
+
+  const filter = ref<FilterConfig>(createDefaultFilterConfig());
+  const viewMode = ref<'grid' | 'list'>('grid');
+  const selectedMediaIds = ref<Set<string>>(new Set());
+  const lastInteractedId = ref<string | null>(null);
+
   const downloadingIds = ref<Set<string>>(new Set());
   const statusToast = ref<{ type: 'ok' | 'error'; message: string } | null>(null);
+
+  const filterResult = computed(() => filterMediaItems(items.value, filter.value));
+  const filteredItems = computed(() => filterResult.value.items);
+  const filterErrors = computed(() => filterResult.value.errors);
+
+  const extensionCounts = computed(() => computeExtensionCounts(items.value));
+  const domainCounts = computed(() => computeDomainCounts(items.value));
 
   const imageCount = computed(() => items.value.filter((i) => i.type === 'image').length);
   const videoCount = computed(() => items.value.filter((i) => i.type === 'video').length);
   const activeTab = computed(() => tabs.value.find((t) => t.active) ?? null);
+  const scannableTabs = computed(() => tabs.value.filter((t) => t.scannable));
+
+  const scannedTabLookup = computed(() => {
+    const map = new Map<number, { id: number; title: string; domain: string }>();
+    for (const t of tabs.value) {
+      map.set(t.id, { id: t.id, title: t.title, domain: t.domain });
+    }
+    for (const item of items.value) {
+      const primaryId = item.sourceTabIds[0];
+      if (typeof primaryId === 'number' && !map.has(primaryId)) {
+        map.set(primaryId, {
+          id: primaryId,
+          title: item.primaryTabTitle,
+          domain: item.domain,
+        });
+      }
+    }
+    return map;
+  });
+
+  const selectedItems = computed(() =>
+    filteredItems.value.filter((item) => selectedMediaIds.value.has(item.id) && !item.restricted)
+  );
+
+  const hasActiveFilter = computed(() => {
+    const f = filter.value;
+    return (
+      f.mediaTypes.length !== 2 ||
+      f.extensions.length > 0 ||
+      f.tabIds.length > 0 ||
+      f.urlInclude.trim() !== '' ||
+      f.urlExclude.trim() !== '' ||
+      f.filenameInclude.trim() !== '' ||
+      f.filenameExclude.trim() !== '' ||
+      (typeof f.minWidth === 'number' && f.minWidth > 0) ||
+      (typeof f.minHeight === 'number' && f.minHeight > 0) ||
+      Boolean(f.hideRestricted)
+    );
+  });
 
   function showToast(type: 'ok' | 'error', message: string): void {
     statusToast.value = { type, message };
@@ -42,6 +106,14 @@ export const useMediaStore = defineStore('media', () => {
         statusToast.value = null;
       }
     }, 3200);
+  }
+
+  async function initPreferences(): Promise<void> {
+    const settings = await getUserSettings();
+    if (settings.scanPreferences.defaultMinSize > 0) {
+      filter.value.minWidth = settings.scanPreferences.defaultMinSize;
+      filter.value.minHeight = settings.scanPreferences.defaultMinSize;
+    }
   }
 
   async function loadCachedScan(): Promise<void> {
@@ -54,35 +126,185 @@ export const useMediaStore = defineStore('media', () => {
     }
   }
 
-  async function refreshTabs(allWindows = false): Promise<void> {
+  async function refreshTabs(includeAllWindows = allWindows.value): Promise<void> {
+    allWindows.value = includeAllWindows;
     try {
-      tabs.value = await sendRuntimeMessage<ScannableTab[]>({
+      const list = await sendRuntimeMessage<ScannableTab[]>({
         type: 'LIST_SCANNABLE_TABS',
-        payload: { allWindows },
+        payload: { allWindows: includeAllWindows },
       });
+      tabs.value = list;
+
+      // Clean up selectedTabIds to only include still-open scannable tabs
+      const validIds = new Set(list.filter((t) => t.scannable).map((t) => t.id));
+      const preserved = selectedTabIds.value.filter((id) => validIds.has(id));
+      if (preserved.length === 0) {
+        const current = list.find((t) => t.active && t.scannable);
+        selectedTabIds.value = current ? [current.id] : [];
+      } else {
+        selectedTabIds.value = preserved;
+      }
     } catch (err) {
       console.error('[mediaStore] Failed to list tabs:', err);
     }
   }
 
-  async function scanCurrentTab(): Promise<void> {
+  function toggleSelectedTab(tabId: number): void {
+    if (selectedTabIds.value.includes(tabId)) {
+      selectedTabIds.value = selectedTabIds.value.filter((id) => id !== tabId);
+    } else {
+      selectedTabIds.value = [...selectedTabIds.value, tabId];
+    }
+  }
+
+  function selectAllScannableTabs(ids?: number[]): void {
+    const targetIds = ids ?? scannableTabs.value.map((t) => t.id);
+    selectedTabIds.value = Array.from(new Set(targetIds));
+  }
+
+  function clearSelectedTabs(): void {
+    selectedTabIds.value = [];
+  }
+
+  function invertSelectedTabs(ids?: number[]): void {
+    const pool = ids ?? scannableTabs.value.map((t) => t.id);
+    const current = new Set(selectedTabIds.value);
+    selectedTabIds.value = pool.filter((id) => !current.has(id));
+  }
+
+  async function scanTargetTabs(explicitTabIds?: number[]): Promise<void> {
     isScanning.value = true;
     scanError.value = null;
     try {
-      await refreshTabs(false);
+      await refreshTabs(allWindows.value);
+      const tabIdsToScan =
+        explicitTabIds ?? (scanMode.value === 'multi' ? selectedTabIds.value : undefined);
+
+      if (scanMode.value === 'multi' && (!tabIdsToScan || tabIdsToScan.length === 0)) {
+        scanError.value = '請至少勾選一個可掃描分頁';
+        return;
+      }
+
       const result = await sendRuntimeMessage<ScanTabsResult>({
         type: 'SCAN_TABS',
-        payload: {},
+        payload: {
+          tabIds: tabIdsToScan,
+        },
       });
       items.value = result.items;
       scannedTabIds.value = result.scannedTabIds;
       skippedTabs.value = result.skippedTabs;
       lastScannedAt.value = result.scannedAt;
+
+      // Reset tab filter if previously selected tab is no longer in scan
+      filter.value.tabIds = filter.value.tabIds.filter((id) => result.scannedTabIds.includes(id));
+
+      // Keep selection only for still-present IDs
+      const presentIds = new Set(result.items.map((i) => i.id));
+      const keptSelection = new Set<string>();
+      for (const id of selectedMediaIds.value) {
+        if (presentIds.has(id)) keptSelection.add(id);
+      }
+      selectedMediaIds.value = keptSelection;
+      lastInteractedId.value = null;
     } catch (err) {
       scanError.value = err instanceof Error ? err.message : String(err);
     } finally {
       isScanning.value = false;
     }
+  }
+
+  async function scanCurrentTab(): Promise<void> {
+    scanMode.value = 'current';
+    await scanTargetTabs(undefined);
+  }
+
+  // Filter mutators
+  function setMediaTypes(types: MediaType[]): void {
+    filter.value.mediaTypes = types;
+  }
+
+  function toggleExtensionFilter(ext: string): void {
+    const lower = ext.toLowerCase();
+    if (filter.value.extensions.includes(lower)) {
+      filter.value.extensions = filter.value.extensions.filter((e) => e !== lower);
+    } else {
+      filter.value.extensions = [...filter.value.extensions, lower];
+    }
+  }
+
+  function toggleTabFilter(tabId: number): void {
+    if (filter.value.tabIds.includes(tabId)) {
+      filter.value.tabIds = filter.value.tabIds.filter((id) => id !== tabId);
+    } else {
+      filter.value.tabIds = [...filter.value.tabIds, tabId];
+    }
+  }
+
+  function applyFilterConfig(next: FilterConfig): void {
+    filter.value = structuredClone(next);
+  }
+
+  function resetFilters(): void {
+    filter.value = createDefaultFilterConfig();
+  }
+
+  // Media item selection (with Shift range support)
+  function toggleMediaSelection(itemId: string, shiftKey = false): void {
+    const list = filteredItems.value;
+    const targetItem = list.find((i) => i.id === itemId);
+    if (!targetItem || targetItem.restricted) return;
+
+    const next = new Set(selectedMediaIds.value);
+
+    if (shiftKey && lastInteractedId.value) {
+      const startIdx = list.findIndex((i) => i.id === lastInteractedId.value);
+      const endIdx = list.findIndex((i) => i.id === itemId);
+      if (startIdx !== -1 && endIdx !== -1) {
+        const [from, to] = startIdx < endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
+        const shouldSelect = !next.has(itemId);
+        for (let i = from; i <= to; i++) {
+          const entry = list[i];
+          if (entry.restricted) continue;
+          if (shouldSelect) next.add(entry.id);
+          else next.delete(entry.id);
+        }
+        selectedMediaIds.value = next;
+        lastInteractedId.value = itemId;
+        return;
+      }
+    }
+
+    if (next.has(itemId)) {
+      next.delete(itemId);
+    } else {
+      next.add(itemId);
+    }
+    selectedMediaIds.value = next;
+    lastInteractedId.value = itemId;
+  }
+
+  function selectAllFiltered(): void {
+    const next = new Set(selectedMediaIds.value);
+    for (const item of filteredItems.value) {
+      if (!item.restricted) next.add(item.id);
+    }
+    selectedMediaIds.value = next;
+  }
+
+  function clearSelection(): void {
+    selectedMediaIds.value = new Set();
+    lastInteractedId.value = null;
+  }
+
+  function invertFilteredSelection(): void {
+    const next = new Set(selectedMediaIds.value);
+    for (const item of filteredItems.value) {
+      if (item.restricted) continue;
+      if (next.has(item.id)) next.delete(item.id);
+      else next.add(item.id);
+    }
+    selectedMediaIds.value = next;
   }
 
   async function downloadSingleItem(item: MediaItem, saveAs = false): Promise<void> {
@@ -119,20 +341,49 @@ export const useMediaStore = defineStore('media', () => {
   return {
     items,
     tabs,
+    scanMode,
+    allWindows,
+    selectedTabIds,
     scannedTabIds,
     skippedTabs,
     isScanning,
     scanError,
     lastScannedAt,
+    filter,
+    viewMode,
+    selectedMediaIds,
     downloadingIds,
     statusToast,
+    filteredItems,
+    filterErrors,
+    extensionCounts,
+    domainCounts,
     imageCount,
     videoCount,
     activeTab,
+    scannableTabs,
+    scannedTabLookup,
+    selectedItems,
+    hasActiveFilter,
     showToast,
+    initPreferences,
     loadCachedScan,
     refreshTabs,
+    toggleSelectedTab,
+    selectAllScannableTabs,
+    clearSelectedTabs,
+    invertSelectedTabs,
+    scanTargetTabs,
     scanCurrentTab,
+    setMediaTypes,
+    toggleExtensionFilter,
+    toggleTabFilter,
+    applyFilterConfig,
+    resetFilters,
+    toggleMediaSelection,
+    selectAllFiltered,
+    clearSelection,
+    invertFilteredSelection,
     downloadSingleItem,
   };
 });

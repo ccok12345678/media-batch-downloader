@@ -29,7 +29,11 @@ async function handleMessage(message: ExtensionMessage): Promise<MessageResponse
     }
 
     case 'SCAN_TABS': {
-      const result = await scanTabs(message.payload?.tabIds);
+      const result = await scanTabs({
+        tabIds: message.payload?.tabIds,
+        includeBackgroundImages: message.payload?.includeBackgroundImages,
+        includeSvg: message.payload?.includeSvg,
+      });
       return { ok: true, data: result };
     }
 

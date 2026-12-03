@@ -11,7 +11,13 @@ import {
   hashString,
   normalizeUrl,
 } from '../shared/url-utils';
-import { saveLastScanResult } from '../shared/storage';
+import { getUserSettings, saveLastScanResult } from '../shared/storage';
+
+export interface ScanTabsOptions {
+  tabIds?: number[];
+  includeBackgroundImages?: boolean;
+  includeSvg?: boolean;
+}
 
 export async function listScannableTabs(allWindows = false): Promise<ScannableTab[]> {
   const queryInfo: chrome.tabs.QueryInfo = allWindows ? {} : { currentWindow: true };
@@ -87,12 +93,20 @@ export function mergeExtractedMedia(
   return Array.from(merged.values());
 }
 
-export async function scanTabs(tabIds?: number[]): Promise<ScanTabsResult> {
+export async function scanTabs(options: ScanTabsOptions = {}): Promise<ScanTabsResult> {
+  const settings = await getUserSettings();
+  const extractOpts = {
+    includeBackgroundImages:
+      options.includeBackgroundImages ?? settings.scanPreferences.includeBackgroundImages,
+    includeSvg: options.includeSvg ?? settings.scanPreferences.includeSvg,
+  };
+
   let targetTabs: chrome.tabs.Tab[] = [];
 
-  if (tabIds && tabIds.length > 0) {
+  if (options.tabIds && options.tabIds.length > 0) {
+    const uniqueIds = Array.from(new Set(options.tabIds));
     const fetched = await Promise.all(
-      tabIds.map(async (id) => {
+      uniqueIds.map(async (id) => {
         try {
           return await chrome.tabs.get(id);
         } catch {
@@ -122,14 +136,24 @@ export async function scanTabs(tabIds?: number[]): Promise<ScanTabsResult> {
     }
   }
 
+  // Parallel scan across all valid tabs (including all frames)
   const scanResults = await Promise.all(
     validTabs.map(async (tab) => {
       const tabId = tab.id as number;
       try {
+        await chrome.scripting.executeScript({
+          target: { tabId, allFrames: true },
+          func: (opts: { includeBackgroundImages: boolean; includeSvg: boolean }) => {
+            (globalThis as { __mediaBatchOptions?: typeof opts }).__mediaBatchOptions = opts;
+          },
+          args: [extractOpts],
+        });
+
         const injections = await chrome.scripting.executeScript({
-          target: { tabId, allFrames: false },
+          target: { tabId, allFrames: true },
           files: ['content/media-extractor.js'],
         });
+
         const rawItems: ExtractedRawMedia[] = [];
         for (const frame of injections) {
           if (Array.isArray(frame.result)) {
