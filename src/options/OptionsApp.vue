@@ -184,7 +184,7 @@ async function handleImportFile(event: Event): Promise<void> {
             v-for="tk in PATH_TOKENS"
             :key="tk"
             type="button"
-            class="px-2 py-0.5 rounded bg-canvas border border-line-subtle text-[11px] font-mono text-ink-secondary hover:border-accent/60 cursor-pointer"
+            class="chip-btn chip-inactive py-0.5 px-2 font-mono"
             @click="appendSubdirToken(tk)"
           >
             +{{ tk }}
@@ -244,7 +244,7 @@ async function handleImportFile(event: Event): Promise<void> {
             v-for="tk in NAME_TOKENS"
             :key="tk"
             type="button"
-            class="px-2 py-0.5 rounded bg-canvas border border-line-subtle text-[11px] font-mono text-ink-secondary hover:border-accent/60 cursor-pointer"
+            class="chip-btn chip-inactive py-0.5 px-2 font-mono"
             @click="appendTemplateToken(tk)"
           >
             +{{ tk }}
@@ -357,8 +357,8 @@ async function handleImportFile(event: Event): Promise<void> {
             class="rounded-md bg-canvas border border-line-subtle px-3 py-2 flex items-center justify-between gap-2"
           >
             <div class="min-w-0">
-              <p class="text-xs font-medium text-ink-primary m-0 truncate">{{ preset.name }}</p>
-              <p class="text-[10px] font-mono text-ink-muted m-0 mt-0.5 truncate">
+              <p class="text-xs font-medium text-ink-primary truncate">{{ preset.name }}</p>
+              <p class="text-[11px] font-mono text-ink-muted mt-0.5 truncate">
                 類型: {{ preset.filter.mediaTypes.join(',') }}
                 <template v-if="preset.filter.extensions.length > 0">
                   · 格式: {{ preset.filter.extensions.join(',') }}

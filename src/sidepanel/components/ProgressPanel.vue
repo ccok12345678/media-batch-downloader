@@ -54,21 +54,21 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
 <template>
   <main class="flex-1 min-h-0 flex flex-col">
     <!-- Overall Progress Card -->
-    <section class="shrink-0 p-3 border-b border-line-subtle bg-surface-1/75 space-y-2.5">
+    <section class="shrink-0 p-3 border-b border-line-subtle bg-surface-1/80 space-y-2.5">
       <div class="flex items-center justify-between gap-2">
         <div>
-          <h2 class="text-xs font-semibold text-ink-primary m-0">批次下載進度</h2>
-          <p class="text-[10px] font-mono text-ink-muted mt-0.5 m-0 tabular-nums">
+          <h2 class="text-sm font-semibold text-ink-primary">批次下載進度</h2>
+          <p class="text-[11px] font-mono text-ink-secondary mt-0.5 tabular-nums">
             並發上限 {{ downloadStore.concurrency }} · 速度 {{ formatSpeed(downloadStore.totalSpeedBps) }} · ETA {{ formatEta(downloadStore.estimatedRemainingSeconds) }}
           </p>
         </div>
-        <span class="text-sm font-mono font-semibold tabular-nums text-accent">
+        <span class="text-base font-mono font-semibold tabular-nums text-accent">
           {{ downloadStore.overallPercent }}%
         </span>
       </div>
 
       <!-- Overall Progress Bar -->
-      <div class="h-2 rounded-full bg-canvas overflow-hidden border border-line-subtle">
+      <div class="h-2 rounded-full bg-canvas overflow-hidden border border-line-strong/60">
         <div
           class="h-full transition-all duration-300"
           :class="
@@ -84,21 +84,21 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
 
       <!-- Summary Counters -->
       <div class="grid grid-cols-4 gap-1.5 text-center font-mono tabular-nums">
-        <div class="rounded bg-canvas border border-line-subtle py-1">
-          <div class="text-xs font-semibold text-ok">{{ downloadStore.counts.completed }}</div>
-          <div class="text-[9px] text-ink-muted">完成</div>
+        <div class="rounded-md bg-canvas border border-line-subtle py-1.5">
+          <div class="text-sm font-semibold text-ok">{{ downloadStore.counts.completed }}</div>
+          <div class="text-[11px] font-sans text-ink-secondary">完成</div>
         </div>
-        <div class="rounded bg-canvas border border-line-subtle py-1">
-          <div class="text-xs font-semibold text-info">{{ downloadStore.counts.downloading }}</div>
-          <div class="text-[9px] text-ink-muted">進行中</div>
+        <div class="rounded-md bg-canvas border border-line-subtle py-1.5">
+          <div class="text-sm font-semibold text-info">{{ downloadStore.counts.downloading }}</div>
+          <div class="text-[11px] font-sans text-ink-secondary">進行中</div>
         </div>
-        <div class="rounded bg-canvas border border-line-subtle py-1">
-          <div class="text-xs font-semibold text-ink-secondary">{{ downloadStore.counts.queued + downloadStore.counts.paused }}</div>
-          <div class="text-[9px] text-ink-muted">排隊/暫停</div>
+        <div class="rounded-md bg-canvas border border-line-subtle py-1.5">
+          <div class="text-sm font-semibold text-ink-primary">{{ downloadStore.counts.queued + downloadStore.counts.paused }}</div>
+          <div class="text-[11px] font-sans text-ink-secondary">排隊/暫停</div>
         </div>
-        <div class="rounded bg-canvas border border-line-subtle py-1">
-          <div class="text-xs font-semibold text-danger">{{ downloadStore.counts.failed }}</div>
-          <div class="text-[9px] text-ink-muted">失敗</div>
+        <div class="rounded-md bg-canvas border border-line-subtle py-1.5">
+          <div class="text-sm font-semibold text-danger">{{ downloadStore.counts.failed }}</div>
+          <div class="text-[11px] font-sans text-ink-secondary">失敗</div>
         </div>
       </div>
 
@@ -106,7 +106,7 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
       <div class="flex flex-wrap items-center gap-1.5">
         <button
           type="button"
-          class="btn-secondary px-2 py-1 text-[11px]"
+          class="btn-secondary px-2.5 py-1 text-xs"
           :disabled="downloadStore.counts.downloading + downloadStore.counts.queued === 0"
           @click="downloadStore.sendControl({ action: 'pause', all: true })"
         >
@@ -116,7 +116,7 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
 
         <button
           type="button"
-          class="btn-secondary px-2 py-1 text-[11px]"
+          class="btn-secondary px-2.5 py-1 text-xs"
           :disabled="downloadStore.counts.paused === 0"
           @click="downloadStore.sendControl({ action: 'resume', all: true })"
         >
@@ -126,7 +126,7 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
 
         <button
           type="button"
-          class="btn-secondary px-2 py-1 text-[11px] text-warn"
+          class="btn-secondary px-2.5 py-1 text-xs text-warn"
           :disabled="downloadStore.counts.failed === 0"
           @click="downloadStore.sendControl({ action: 'retry', all: true })"
         >
@@ -136,7 +136,7 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
 
         <button
           type="button"
-          class="btn-ghost px-2 py-1 text-[11px] text-danger"
+          class="btn-ghost px-2 py-1 text-xs text-danger"
           :disabled="downloadStore.counts.active === 0"
           @click="downloadStore.sendControl({ action: 'cancel', all: true })"
         >
@@ -145,7 +145,7 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
 
         <button
           type="button"
-          class="btn-ghost px-2 py-1 text-[11px] ml-auto"
+          class="btn-ghost px-2 py-1 text-xs ml-auto"
           :disabled="downloadStore.counts.completed + downloadStore.counts.cancelled === 0"
           @click="downloadStore.sendControl({ action: 'clear_completed' })"
         >
@@ -155,7 +155,7 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
     </section>
 
     <!-- Status Filter Tabs -->
-    <nav class="shrink-0 px-3 py-1.5 border-b border-line-subtle bg-canvas flex items-center gap-1">
+    <nav class="shrink-0 px-3 py-1.5 border-b border-line-subtle bg-canvas flex items-center gap-1" aria-label="任務狀態篩選">
       <button
         v-for="tab in [
           { id: 'all', label: `全部 (${downloadStore.counts.total})` },
@@ -165,12 +165,9 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
         ] as const"
         :key="tab.id"
         type="button"
-        class="px-2 py-1 rounded text-[11px] cursor-pointer transition-colors"
-        :class="
-          downloadStore.statusFilter === tab.id
-            ? 'bg-surface-2 text-ink-primary font-medium'
-            : 'text-ink-muted hover:text-ink-secondary'
-        "
+        class="seg-btn px-2 py-1 text-xs"
+        :class="downloadStore.statusFilter === tab.id ? 'seg-btn-active' : 'seg-btn-inactive'"
+        :aria-pressed="downloadStore.statusFilter === tab.id"
         @click="downloadStore.statusFilter = tab.id"
       >
         {{ tab.label }}
@@ -183,9 +180,9 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
         v-if="downloadStore.filteredTasks.length === 0"
         class="h-full flex flex-col items-center justify-center text-center text-ink-muted px-6 gap-2"
       >
-        <span class="i-lucide-inbox text-3xl opacity-50" />
-        <p class="text-xs text-ink-secondary font-medium">目前沒有下載任務</p>
-        <p class="text-[11px] leading-relaxed">
+        <span class="i-lucide-inbox text-3xl opacity-60" />
+        <p class="text-xs text-ink-primary font-medium">目前沒有下載任務</p>
+        <p class="text-xs text-ink-secondary leading-relaxed">
           在「探索」分頁勾選媒體項目並點擊「開始下載」，佇列進度會顯示於此處。
         </p>
       </div>
@@ -199,21 +196,21 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
           <div class="min-w-0 flex-1">
             <div class="flex items-center gap-1.5">
               <span
-                class="inline-flex items-center gap-1 px-1.5 py-0.2 rounded text-[9px] font-medium border shrink-0"
+                class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold border shrink-0"
                 :class="statusMeta(task.status).cls"
               >
-                <span :class="statusMeta(task.status).icon" class="text-[10px]" />
+                <span :class="statusMeta(task.status).icon" class="text-[11px]" />
                 <span>{{ statusMeta(task.status).label }}</span>
               </span>
               <p
-                class="text-xs font-medium text-ink-primary truncate m-0"
+                class="text-xs font-semibold text-ink-primary truncate"
                 :title="extractFilename(task.targetRelativePath)"
               >
                 {{ extractFilename(task.targetRelativePath) }}
               </p>
             </div>
             <p
-              class="text-[10px] font-mono text-ink-muted truncate mt-0.5 m-0"
+              class="text-[11px] font-mono text-ink-muted truncate mt-1"
               :title="task.targetRelativePath"
             >
               {{ task.targetRelativePath }}
@@ -227,6 +224,7 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
               type="button"
               class="btn-ghost p-1"
               title="暫停"
+              aria-label="暫停"
               @click="downloadStore.sendControl({ action: 'pause', taskId: task.taskId })"
             >
               <span class="i-lucide-pause text-xs" />
@@ -237,6 +235,7 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
               type="button"
               class="btn-ghost p-1 text-info"
               title="繼續"
+              aria-label="繼續"
               @click="downloadStore.sendControl({ action: 'resume', taskId: task.taskId })"
             >
               <span class="i-lucide-play text-xs" />
@@ -247,6 +246,7 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
               type="button"
               class="btn-ghost p-1 text-danger"
               title="取消"
+              aria-label="取消"
               @click="downloadStore.sendControl({ action: 'cancel', taskId: task.taskId })"
             >
               <span class="i-lucide-x text-xs" />
@@ -255,7 +255,7 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
             <button
               v-if="task.status === 'failed' && typeof task.sourceTabId === 'number'"
               type="button"
-              class="btn-secondary px-1.5 py-0.5 text-[10px] text-warn border-warn/40"
+              class="btn-secondary px-2 py-1 text-[11px] text-warn border-warn/50"
               title="若因防盜鏈 (403/Referer) 失敗，改由原分頁環境 fetch 轉存"
               @click="downloadStore.sendControl({ action: 'retry_via_tab', taskId: task.taskId })"
             >
@@ -266,7 +266,7 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
             <button
               v-if="task.status === 'failed' || task.status === 'cancelled'"
               type="button"
-              class="btn-secondary px-1.5 py-0.5 text-[10px]"
+              class="btn-secondary px-2 py-1 text-[11px]"
               title="重新下載"
               @click="downloadStore.sendControl({ action: 'retry', taskId: task.taskId })"
             >
@@ -277,7 +277,7 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
             <button
               v-if="task.status === 'completed' && typeof task.chromeDownloadId === 'number'"
               type="button"
-              class="btn-secondary px-1.5 py-0.5 text-[10px]"
+              class="btn-secondary px-2 py-1 text-[11px]"
               title="在檔案總管中顯示"
               @click="downloadStore.sendControl({ action: 'show', taskId: task.taskId })"
             >
@@ -308,7 +308,7 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
             <div v-else class="h-full w-1/2 bg-info/70 animate-pulse rounded-full" />
           </div>
 
-          <div class="flex items-center justify-between text-[10px] font-mono text-ink-muted tabular-nums">
+          <div class="flex items-center justify-between text-[11px] font-mono text-ink-secondary tabular-nums">
             <span>
               {{ formatBytes(downloadStore.getTaskMetrics(task).bytesReceived) }}
               <template v-if="downloadStore.getTaskMetrics(task).totalBytes > 0">
@@ -331,7 +331,7 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
         <!-- Error Banner -->
         <div
           v-if="task.error && task.status === 'failed'"
-          class="text-[10px] font-mono text-danger bg-danger/10 border border-danger/30 rounded px-2 py-1 break-all"
+          class="text-[11px] font-mono text-danger bg-danger/12 border border-danger/35 rounded px-2 py-1.5 break-all"
         >
           錯誤：{{ task.error }}
         </div>

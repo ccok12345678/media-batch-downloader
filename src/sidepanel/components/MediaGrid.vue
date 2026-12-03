@@ -26,7 +26,7 @@ const virtualizer = useVirtualizer(
   computed(() => ({
     count: virtualCount.value,
     getScrollElement: () => scrollContainerRef.value,
-    estimateSize: () => (mediaStore.viewMode === 'grid' ? 196 : 58),
+    estimateSize: () => (mediaStore.viewMode === 'grid' ? 204 : 64),
     overscan: 6,
   }))
 );
@@ -53,44 +53,44 @@ function handleCardClick(item: MediaItem, event: MouseEvent): void {
     <!-- Selection & View Mode Sub-Toolbar -->
     <div
       v-if="mediaStore.items.length > 0"
-      class="shrink-0 px-3 py-1.5 border-b border-line-subtle bg-canvas flex items-center justify-between gap-2 text-[11px]"
+      class="shrink-0 px-3 py-1.5 border-b border-line-subtle bg-canvas flex items-center justify-between gap-2 text-xs"
     >
-      <div class="flex items-center gap-2">
+      <div class="flex items-center gap-1">
         <button
           type="button"
-          class="text-ink-secondary hover:text-ink-primary cursor-pointer bg-transparent border-0 p-0"
+          class="btn-ghost px-2 py-1 text-xs"
           @click="mediaStore.selectAllFiltered()"
         >
           全選
         </button>
         <button
           type="button"
-          class="text-ink-secondary hover:text-ink-primary cursor-pointer bg-transparent border-0 p-0"
+          class="btn-ghost px-2 py-1 text-xs"
           @click="mediaStore.invertFilteredSelection()"
         >
           反選
         </button>
         <button
           type="button"
-          class="text-ink-muted hover:text-ink-primary cursor-pointer bg-transparent border-0 p-0"
+          class="btn-ghost px-2 py-1 text-xs text-ink-muted hover:text-ink-primary"
           @click="mediaStore.clearSelection()"
         >
           取消
         </button>
-        <span class="font-mono text-ink-muted">
-          · 已選 {{ mediaStore.selectedItems.length }}
+        <span class="font-mono text-[11px] text-ink-muted pl-1 tabular-nums">
+          · 已選
+          <strong :class="mediaStore.selectedItems.length > 0 ? 'text-ink-primary font-semibold' : 'font-normal'">
+            {{ mediaStore.selectedItems.length }}
+          </strong>
         </span>
       </div>
 
-      <div class="flex items-center gap-0.5 rounded bg-surface-1 p-0.5 border border-line-subtle">
+      <div class="seg-track">
         <button
           type="button"
-          class="p-1 rounded cursor-pointer transition-colors"
-          :class="
-            mediaStore.viewMode === 'grid'
-              ? 'bg-surface-2 text-ink-primary'
-              : 'text-ink-muted hover:text-ink-secondary'
-          "
+          class="seg-btn p-1.5"
+          :class="mediaStore.viewMode === 'grid' ? 'seg-btn-active' : 'seg-btn-inactive'"
+          :aria-pressed="mediaStore.viewMode === 'grid'"
           title="格狀檢視"
           aria-label="格狀檢視"
           @click="mediaStore.viewMode = 'grid'"
@@ -99,12 +99,9 @@ function handleCardClick(item: MediaItem, event: MouseEvent): void {
         </button>
         <button
           type="button"
-          class="p-1 rounded cursor-pointer transition-colors"
-          :class="
-            mediaStore.viewMode === 'list'
-              ? 'bg-surface-2 text-ink-primary'
-              : 'text-ink-muted hover:text-ink-secondary'
-          "
+          class="seg-btn p-1.5"
+          :class="mediaStore.viewMode === 'list' ? 'seg-btn-active' : 'seg-btn-inactive'"
+          :aria-pressed="mediaStore.viewMode === 'list'"
           title="列表檢視"
           aria-label="列表檢視"
           @click="mediaStore.viewMode = 'list'"
@@ -190,21 +187,21 @@ function handleCardClick(item: MediaItem, event: MouseEvent): void {
 
                 <!-- Selection Checkbox Indicator -->
                 <div
-                  class="absolute top-1.5 left-1.5 w-4 h-4 rounded flex items-center justify-center border transition-colors"
+                  class="absolute top-1.5 left-1.5 w-4.5 h-4.5 rounded flex items-center justify-center border shadow-sm transition-colors"
                   :class="
                     item.restricted
-                      ? 'bg-canvas/70 border-line-subtle opacity-40'
+                      ? 'bg-canvas/75 border-line-subtle opacity-45'
                       : mediaStore.selectedMediaIds.has(item.id)
-                        ? 'bg-accent border-accent text-white'
-                        : 'bg-canvas/75 border-line-strong text-transparent group-hover:border-ink-secondary'
+                        ? 'bg-accent-solid border-accent text-white'
+                        : 'bg-canvas/85 border-ink-secondary/80 text-transparent group-hover:border-ink-primary'
                   "
                 >
-                  <span class="i-lucide-check text-[10px]" />
+                  <span class="i-lucide-check text-[11px]" />
                 </div>
 
                 <!-- Format Badge -->
                 <span
-                  class="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded text-[9px] font-mono uppercase bg-canvas/85 text-ink-primary border border-line-subtle"
+                  class="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold uppercase bg-canvas/90 text-ink-primary border border-line-strong/80 shadow-sm"
                 >
                   {{ item.ext || item.type }}
                 </span>
@@ -212,7 +209,7 @@ function handleCardClick(item: MediaItem, event: MouseEvent): void {
                 <!-- Dimensions Badge -->
                 <span
                   v-if="formatDimensions(item)"
-                  class="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded text-[9px] font-mono tabular-nums bg-canvas/85 text-ink-secondary"
+                  class="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded text-[10px] font-mono font-medium tabular-nums bg-canvas/90 text-ink-primary border border-line-subtle shadow-sm"
                 >
                   {{ formatDimensions(item) }}
                 </span>
@@ -220,7 +217,7 @@ function handleCardClick(item: MediaItem, event: MouseEvent): void {
                 <!-- Multi-tab Source Count Badge -->
                 <span
                   v-if="item.sourceTabIds.length > 1"
-                  class="absolute bottom-1.5 left-1.5 px-1 py-0.5 rounded text-[9px] font-mono bg-info/20 text-info border border-info/30"
+                  class="absolute bottom-1.5 left-1.5 px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-canvas/90 text-info border border-info/55"
                   :title="`出現在 ${item.sourceTabIds.length} 個分頁`"
                 >
                   {{ item.sourceTabIds.length }}T
@@ -229,7 +226,7 @@ function handleCardClick(item: MediaItem, event: MouseEvent): void {
                 <!-- Restricted Tag -->
                 <span
                   v-if="item.restricted"
-                  class="absolute inset-x-1.5 bottom-1.5 px-1.5 py-0.5 rounded text-[9px] bg-warn/90 text-canvas font-semibold text-center truncate"
+                  class="absolute inset-x-1.5 bottom-1.5 px-1.5 py-0.5 rounded text-[10px] bg-warn text-canvas font-semibold text-center truncate"
                   :title="item.restrictionReason"
                 >
                   串流／受限
@@ -239,30 +236,32 @@ function handleCardClick(item: MediaItem, event: MouseEvent): void {
               <!-- Footer -->
               <div class="p-2 flex flex-col gap-1">
                 <p
-                  class="text-[11px] text-ink-primary font-medium truncate m-0"
+                  class="text-xs text-ink-primary font-medium truncate"
                   :title="item.originalFilename + (item.ext ? '.' + item.ext : '')"
                 >
                   {{ item.originalFilename }}
                 </p>
                 <div class="flex items-center justify-between gap-1">
-                  <span class="text-[10px] font-mono text-ink-muted truncate" :title="item.domain">
+                  <span class="text-[11px] font-mono text-ink-muted truncate" :title="item.domain">
                     {{ item.domain }}
                   </span>
                   <div class="flex items-center gap-1 shrink-0">
                     <button
                       type="button"
-                      class="btn-ghost px-1 py-0.5 text-[10px]"
+                      class="btn-ghost p-1"
                       :disabled="item.restricted || mediaStore.downloadingIds.has(item.id)"
                       title="另存新檔（詢問儲存位置）"
+                      aria-label="另存新檔"
                       @click.stop="mediaStore.downloadSingleItem(item, true)"
                     >
                       <span class="i-lucide-folder-input text-xs" />
                     </button>
                     <button
                       type="button"
-                      class="btn-secondary px-1.5 py-0.5 text-[10px]"
+                      class="btn-secondary px-1.5 py-1"
                       :disabled="item.restricted || mediaStore.downloadingIds.has(item.id)"
                       title="立即下載此檔案"
+                      aria-label="立即下載此檔案"
                       @click.stop="mediaStore.downloadSingleItem(item, false)"
                     >
                       <span
@@ -321,21 +320,23 @@ function handleCardClick(item: MediaItem, event: MouseEvent): void {
 
               <div class="min-w-0 flex-1">
                 <div class="flex items-center gap-1.5">
-                  <span class="text-[11px] font-medium text-ink-primary truncate">
+                  <span class="text-xs font-medium text-ink-primary truncate">
                     {{ mediaStore.filteredItems[vRow.index].originalFilename }}
                   </span>
-                  <span class="text-[9px] font-mono uppercase px-1 rounded bg-surface-2 text-ink-secondary shrink-0">
+                  <span
+                    class="text-[10px] font-mono font-semibold uppercase px-1.5 py-0.2 rounded bg-surface-2 text-ink-secondary border border-line-subtle shrink-0"
+                  >
                     {{ mediaStore.filteredItems[vRow.index].ext || mediaStore.filteredItems[vRow.index].type }}
                   </span>
                 </div>
-                <div class="flex items-center gap-2 text-[10px] font-mono text-ink-muted">
+                <div class="flex items-center gap-2 text-[11px] font-mono text-ink-muted mt-0.5">
                   <span class="truncate">{{ mediaStore.filteredItems[vRow.index].domain }}</span>
-                  <span v-if="formatDimensions(mediaStore.filteredItems[vRow.index])" class="shrink-0">
+                  <span v-if="formatDimensions(mediaStore.filteredItems[vRow.index])" class="shrink-0 text-ink-secondary">
                     {{ formatDimensions(mediaStore.filteredItems[vRow.index]) }}
                   </span>
                   <span
                     v-if="mediaStore.filteredItems[vRow.index].restricted"
-                    class="text-warn shrink-0"
+                    class="text-warn font-medium shrink-0"
                   >
                     受限
                   </span>

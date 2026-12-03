@@ -44,36 +44,30 @@ async function handleScan(): Promise<void> {
 </script>
 
 <template>
-  <section class="shrink-0 border-b border-line-subtle bg-surface-1/75">
+  <section class="shrink-0 border-b border-line-subtle bg-surface-1/80">
     <!-- Top Compact Scan Bar -->
     <div class="px-3 py-2 flex items-center justify-between gap-2">
-      <div class="flex items-center gap-1 rounded-md bg-canvas p-0.5 border border-line-subtle">
+      <div class="seg-track">
         <button
           type="button"
-          class="px-2 py-1 text-[11px] font-medium rounded transition-colors cursor-pointer"
-          :class="
-            mediaStore.scanMode === 'current'
-              ? 'bg-surface-2 text-ink-primary'
-              : 'text-ink-muted hover:text-ink-secondary'
-          "
+          class="seg-btn"
+          :class="mediaStore.scanMode === 'current' ? 'seg-btn-active' : 'seg-btn-inactive'"
+          :aria-pressed="mediaStore.scanMode === 'current'"
           @click="switchMode('current')"
         >
           當前分頁
         </button>
         <button
           type="button"
-          class="px-2 py-1 text-[11px] font-medium rounded transition-colors cursor-pointer flex items-center gap-1"
-          :class="
-            mediaStore.scanMode === 'multi'
-              ? 'bg-surface-2 text-ink-primary'
-              : 'text-ink-muted hover:text-ink-secondary'
-          "
+          class="seg-btn"
+          :class="mediaStore.scanMode === 'multi' ? 'seg-btn-active' : 'seg-btn-inactive'"
+          :aria-pressed="mediaStore.scanMode === 'multi'"
           @click="switchMode('multi')"
         >
           <span>多分頁</span>
           <span
             v-if="mediaStore.scanMode === 'multi'"
-            class="font-mono text-[10px] px-1 rounded bg-accent/20 text-accent"
+            class="font-mono text-[10px] font-semibold px-1.5 rounded bg-accent/20 text-accent"
           >
             {{ mediaStore.selectedTabIds.length }}
           </span>
@@ -84,12 +78,13 @@ async function handleScan(): Promise<void> {
         <button
           v-if="mediaStore.scanMode === 'multi'"
           type="button"
-          class="btn-secondary px-2 py-1"
+          class="btn-secondary px-2.5 py-1.5 text-xs"
+          :aria-expanded="showMultiDrawer"
           :title="showMultiDrawer ? '收合分頁清單' : '展開分頁清單'"
           @click="showMultiDrawer = !showMultiDrawer"
         >
           <span class="i-lucide-layers text-xs" />
-          <span class="text-[11px]">選擇</span>
+          <span>選擇</span>
           <span
             class="text-xs transition-transform"
             :class="showMultiDrawer ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'"
@@ -98,7 +93,7 @@ async function handleScan(): Promise<void> {
 
         <button
           type="button"
-          class="btn-primary py-1"
+          class="btn-primary py-1.5 px-3"
           :disabled="mediaStore.isScanning"
           @click="handleScan"
         >
@@ -122,17 +117,23 @@ async function handleScan(): Promise<void> {
     </div>
 
     <!-- Current Target Summary Line -->
-    <div class="px-3 pb-2 flex items-center justify-between gap-2 text-[11px] text-ink-muted">
+    <div class="px-3 pb-2 flex items-center justify-between gap-2 text-xs text-ink-muted">
       <div class="flex items-center gap-1.5 min-w-0">
-        <span class="i-lucide-globe text-xs shrink-0" />
-        <span v-if="mediaStore.scanMode === 'current'" class="truncate text-ink-secondary">
+        <span class="i-lucide-globe text-xs text-ink-muted shrink-0" />
+        <span
+          v-if="mediaStore.scanMode === 'current'"
+          class="truncate text-ink-secondary"
+          :title="mediaStore.activeTab?.title"
+        >
           {{ mediaStore.activeTab?.title || '目前作用中分頁' }}
         </span>
         <span v-else class="truncate text-ink-secondary">
           已掃描 {{ mediaStore.scannedTabIds.length }} 個分頁（待掃描 {{ mediaStore.selectedTabIds.length }} 個）
         </span>
       </div>
-      <span class="font-mono tabular-nums shrink-0">
+      <span
+        class="font-mono text-[11px] font-medium tabular-nums shrink-0 px-1.5 py-0.5 rounded bg-canvas border border-line-subtle text-ink-secondary"
+      >
         {{ mediaStore.filteredItems.length }}/{{ mediaStore.items.length }}
       </span>
     </div>
@@ -140,29 +141,33 @@ async function handleScan(): Promise<void> {
     <!-- Collapsible Multi-Tab Selection Drawer -->
     <div
       v-if="mediaStore.scanMode === 'multi' && showMultiDrawer"
-      class="border-t border-line-subtle bg-canvas/90 px-3 py-2.5 space-y-2"
+      class="border-t border-line-subtle bg-canvas/95 px-3 py-2.5 space-y-2"
     >
       <div class="flex items-center gap-1.5">
         <div class="relative flex-1">
-          <span class="i-lucide-search text-xs text-ink-muted absolute left-2 top-1/2 -translate-y-1/2" />
+          <span
+            class="i-lucide-search text-xs text-ink-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+          />
           <input
             v-model="tabQuery"
             type="text"
-            class="input-field pl-7 py-1"
+            class="input-field pl-7 py-1.5"
             placeholder="篩選分頁標題或網域..."
+            aria-label="篩選分頁標題或網域"
           />
         </div>
         <button
           type="button"
-          class="btn-secondary py-1 px-2 text-[11px] shrink-0"
-          :class="mediaStore.allWindows ? 'border-accent text-accent' : ''"
+          class="btn-secondary py-1.5 px-2.5 text-xs shrink-0"
+          :class="mediaStore.allWindows ? '!border-accent text-accent' : ''"
+          :aria-pressed="mediaStore.allWindows"
           @click="toggleAllWindows"
         >
           {{ mediaStore.allWindows ? '所有視窗' : '目前視窗' }}
         </button>
         <button
           type="button"
-          class="btn-ghost p-1"
+          class="btn-ghost p-1.5"
           title="重新整理分頁清單"
           aria-label="重新整理分頁清單"
           @click="mediaStore.refreshTabs(mediaStore.allWindows)"
@@ -171,51 +176,51 @@ async function handleScan(): Promise<void> {
         </button>
       </div>
 
-      <div class="flex items-center justify-between text-[11px]">
-        <div class="flex items-center gap-2">
+      <div class="flex items-center justify-between text-xs">
+        <div class="flex items-center gap-2.5">
           <button
             type="button"
-            class="text-ink-secondary hover:text-ink-primary underline-offset-2 hover:underline cursor-pointer bg-transparent border-0 p-0"
+            class="text-xs font-medium text-ink-secondary hover:text-ink-primary underline-offset-2 hover:underline cursor-pointer"
             @click="mediaStore.selectAllScannableTabs(visibleScannableIds)"
           >
             全選可掃描
           </button>
           <button
             type="button"
-            class="text-ink-secondary hover:text-ink-primary underline-offset-2 hover:underline cursor-pointer bg-transparent border-0 p-0"
+            class="text-xs font-medium text-ink-secondary hover:text-ink-primary underline-offset-2 hover:underline cursor-pointer"
             @click="mediaStore.invertSelectedTabs(visibleScannableIds)"
           >
             反選
           </button>
           <button
             type="button"
-            class="text-ink-muted hover:text-ink-primary underline-offset-2 hover:underline cursor-pointer bg-transparent border-0 p-0"
+            class="text-xs text-ink-muted hover:text-ink-primary underline-offset-2 hover:underline cursor-pointer"
             @click="mediaStore.clearSelectedTabs()"
           >
             清除
           </button>
         </div>
-        <span class="font-mono text-ink-muted">
+        <span class="font-mono text-[11px] text-ink-muted">
           可掃描 {{ visibleScannableIds.length }}/{{ visibleTabs.length }}
         </span>
       </div>
 
-      <ul class="max-h-48 overflow-y-auto space-y-1 m-0 p-0 list-none">
+      <ul class="max-h-48 overflow-y-auto space-y-1.5">
         <li
           v-for="tab in visibleTabs"
           :key="tab.id"
-          class="rounded border px-2 py-1.5 flex items-start gap-2 transition-colors"
+          class="rounded-md border px-2.5 py-2 flex items-start gap-2 transition-colors"
           :class="
             !tab.scannable
-              ? 'border-line-subtle/60 bg-surface-1/30 opacity-60'
+              ? 'border-line-subtle bg-surface-1/40 opacity-65'
               : mediaStore.selectedTabIds.includes(tab.id)
-                ? 'border-accent/50 bg-accent/8'
+                ? 'border-accent/65 bg-accent/10'
                 : 'border-line-subtle bg-surface-1 hover:border-line-strong'
           "
         >
           <input
             type="checkbox"
-            class="mt-0.5 accent-accent cursor-pointer shrink-0"
+            class="mt-0.5 w-3.5 h-3.5 accent-accent cursor-pointer shrink-0"
             :disabled="!tab.scannable"
             :checked="mediaStore.selectedTabIds.includes(tab.id)"
             @change="mediaStore.toggleSelectedTab(tab.id)"
@@ -224,24 +229,24 @@ async function handleScan(): Promise<void> {
             v-if="tab.favIconUrl"
             :src="tab.favIconUrl"
             alt=""
-            class="w-3.5 h-3.5 rounded-xs mt-0.5 shrink-0 object-contain"
+            class="w-4 h-4 rounded-xs mt-0.5 shrink-0 object-contain"
           />
           <span v-else class="i-lucide-file text-xs text-ink-muted mt-0.5 shrink-0" />
 
           <div class="min-w-0 flex-1">
             <div class="flex items-center gap-1.5">
-              <span class="text-[11px] text-ink-primary truncate font-medium">{{ tab.title }}</span>
+              <span class="text-xs text-ink-primary truncate font-medium">{{ tab.title }}</span>
               <span
                 v-if="tab.active"
-                class="text-[9px] font-mono px-1 rounded bg-info/15 text-info shrink-0"
+                class="text-[10px] font-mono font-semibold px-1.5 rounded bg-info/18 text-info border border-info/35 shrink-0"
               >
                 ACTIVE
               </span>
             </div>
-            <p v-if="tab.scannable" class="text-[10px] font-mono text-ink-muted truncate m-0">
+            <p v-if="tab.scannable" class="text-[11px] font-mono text-ink-muted truncate mt-0.5">
               {{ tab.domain }}
             </p>
-            <p v-else class="text-[10px] text-warn truncate m-0">
+            <p v-else class="text-[11px] text-warn truncate mt-0.5">
               {{ tab.unscannableReason }}
             </p>
           </div>

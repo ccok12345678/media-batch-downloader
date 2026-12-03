@@ -107,66 +107,70 @@ function quickSelectDomain(event: Event): void {
   urlIncludeInput.value = val;
   mediaStore.filter.urlInclude = val;
 }
+
+function formatTabChipLabel(title: string | undefined, tid: number): string {
+  const raw = (title || `Tab #${tid}`).trim();
+  const maxLen = 26;
+  if (raw.length <= maxLen) return raw;
+  // Remove common trailing site suffix (" - Site", " | Site", " – Site") so unique filename/item stays visible
+  const stripped = raw.replace(/\s+[-–—|]\s+[^-–—|]{1,32}$/, '').trim() || raw;
+  if (stripped.length <= maxLen) return stripped;
+  const headLen = 9;
+  const tailLen = maxLen - headLen - 1;
+  return `${stripped.slice(0, headLen)}…${stripped.slice(-tailLen)}`;
+}
 </script>
 
 <template>
-  <section class="shrink-0 border-b border-line-subtle bg-surface-1/40">
+  <section class="shrink-0 border-b border-line-subtle bg-surface-1/50">
     <!-- Always-visible primary filter row -->
     <div class="px-3 py-2 space-y-2">
       <div class="flex items-center justify-between gap-2">
         <!-- Media Type Segmented Switch -->
-        <div class="flex rounded-md bg-canvas p-0.5 border border-line-subtle">
+        <div class="seg-track">
           <button
             type="button"
-            class="px-2 py-0.5 text-[11px] rounded cursor-pointer transition-colors"
-            :class="
-              mediaTypeMode === 'all'
-                ? 'bg-surface-2 text-ink-primary font-medium'
-                : 'text-ink-muted hover:text-ink-secondary'
-            "
+            class="seg-btn px-2 py-1 text-xs"
+            :class="mediaTypeMode === 'all' ? 'seg-btn-active' : 'seg-btn-inactive'"
+            :aria-pressed="mediaTypeMode === 'all'"
             @click="selectMediaType('all')"
           >
             全部 ({{ mediaStore.items.length }})
           </button>
           <button
             type="button"
-            class="px-2 py-0.5 text-[11px] rounded cursor-pointer transition-colors"
-            :class="
-              mediaTypeMode === 'image'
-                ? 'bg-surface-2 text-ink-primary font-medium'
-                : 'text-ink-muted hover:text-ink-secondary'
-            "
+            class="seg-btn px-2 py-1 text-xs"
+            :class="mediaTypeMode === 'image' ? 'seg-btn-active' : 'seg-btn-inactive'"
+            :aria-pressed="mediaTypeMode === 'image'"
             @click="selectMediaType('image')"
           >
             圖片 ({{ mediaStore.imageCount }})
           </button>
           <button
             type="button"
-            class="px-2 py-0.5 text-[11px] rounded cursor-pointer transition-colors"
-            :class="
-              mediaTypeMode === 'video'
-                ? 'bg-surface-2 text-ink-primary font-medium'
-                : 'text-ink-muted hover:text-ink-secondary'
-            "
+            class="seg-btn px-2 py-1 text-xs"
+            :class="mediaTypeMode === 'video' ? 'seg-btn-active' : 'seg-btn-inactive'"
+            :aria-pressed="mediaTypeMode === 'video'"
             @click="selectMediaType('video')"
           >
             影片 ({{ mediaStore.videoCount }})
           </button>
         </div>
 
-        <div class="flex items-center gap-1">
+        <div class="flex items-center gap-1.5">
           <button
             v-if="mediaStore.hasActiveFilter"
             type="button"
-            class="btn-ghost px-1.5 py-0.5 text-[11px] text-accent"
+            class="btn-ghost px-2 py-1 text-xs text-accent hover:text-accent-hover"
             @click="mediaStore.resetFilters()"
           >
             重置
           </button>
           <button
             type="button"
-            class="btn-secondary px-2 py-0.5 text-[11px]"
-            :class="expanded || mediaStore.hasActiveFilter ? 'border-accent/60 text-ink-primary' : ''"
+            class="btn-secondary px-2.5 py-1 text-xs"
+            :class="expanded || mediaStore.hasActiveFilter ? '!border-accent text-ink-primary' : ''"
+            :aria-expanded="expanded"
             @click="expanded = !expanded"
           >
             <span class="i-lucide-sliders-horizontal text-xs" />
@@ -180,39 +184,38 @@ function quickSelectDomain(event: Event): void {
       </div>
 
       <!-- Dynamic Extension Chips -->
-      <div v-if="mediaStore.extensionCounts.length > 0" class="flex flex-wrap gap-1">
+      <div v-if="mediaStore.extensionCounts.length > 0" class="flex flex-wrap gap-1.5">
         <button
           v-for="entry in mediaStore.extensionCounts"
           :key="entry.ext"
           type="button"
-          class="px-1.5 py-0.5 rounded text-[10px] font-mono uppercase border transition-colors cursor-pointer"
+          class="chip-btn py-0.5 px-2 font-mono uppercase"
           :class="
-            mediaStore.filter.extensions.includes(entry.ext)
-              ? 'bg-accent/18 border-accent text-accent font-semibold'
-              : 'bg-canvas border-line-subtle text-ink-secondary hover:border-line-strong'
+            mediaStore.filter.extensions.includes(entry.ext) ? 'chip-active' : 'chip-inactive'
           "
+          :aria-pressed="mediaStore.filter.extensions.includes(entry.ext)"
           @click="mediaStore.toggleExtensionFilter(entry.ext)"
         >
-          {{ entry.ext }} <span class="opacity-70">{{ entry.count }}</span>
+          <span>{{ entry.ext }}</span>
+          <span class="text-ink-muted tabular-nums">{{ entry.count }}</span>
         </button>
       </div>
     </div>
 
     <!-- Collapsible Advanced Filter Controls -->
-    <div v-if="expanded" class="px-3 pb-3 pt-2 border-t border-line-subtle/70 bg-canvas/50 space-y-2.5">
+    <div v-if="expanded" class="px-3 pb-3 pt-2.5 border-t border-line-subtle bg-canvas/75 space-y-3">
       <!-- Filename Filter -->
-      <div class="space-y-1">
-        <div class="flex items-center justify-between">
-          <label class="text-[11px] text-ink-secondary font-medium">檔案名稱</label>
-          <div class="flex items-center gap-1">
+      <div class="space-y-1.5">
+        <div class="flex items-center justify-between gap-2">
+          <label for="filter-filename-include" class="text-xs text-ink-primary font-medium">
+            檔案名稱
+          </label>
+          <div class="flex items-center gap-1.5">
             <button
               type="button"
-              class="px-1.5 py-0.5 rounded text-[10px] font-mono border cursor-pointer"
-              :class="
-                mediaStore.filter.filenameCaseSensitive
-                  ? 'bg-accent/18 border-accent text-accent'
-                  : 'bg-surface-1 border-line-subtle text-ink-muted'
-              "
+              class="chip-btn py-0.5 px-2 font-mono"
+              :class="mediaStore.filter.filenameCaseSensitive ? 'chip-active' : 'chip-inactive'"
+              :aria-pressed="mediaStore.filter.filenameCaseSensitive"
               title="區分大小寫"
               @click="mediaStore.filter.filenameCaseSensitive = !mediaStore.filter.filenameCaseSensitive"
             >
@@ -220,12 +223,9 @@ function quickSelectDomain(event: Event): void {
             </button>
             <button
               type="button"
-              class="px-1.5 py-0.5 rounded text-[10px] font-mono border cursor-pointer"
-              :class="
-                mediaStore.filter.filenameUseRegex
-                  ? 'bg-accent/18 border-accent text-accent'
-                  : 'bg-surface-1 border-line-subtle text-ink-muted'
-              "
+              class="chip-btn py-0.5 px-2 font-mono"
+              :class="mediaStore.filter.filenameUseRegex ? 'chip-active' : 'chip-inactive'"
+              :aria-pressed="mediaStore.filter.filenameUseRegex"
               title="切換正規表達式模式"
               @click="mediaStore.filter.filenameUseRegex = !mediaStore.filter.filenameUseRegex"
             >
@@ -233,12 +233,9 @@ function quickSelectDomain(event: Event): void {
             </button>
             <button
               type="button"
-              class="px-1.5 py-0.5 rounded text-[10px] border cursor-pointer"
-              :class="
-                showExclude
-                  ? 'bg-surface-2 border-line-strong text-ink-primary'
-                  : 'bg-surface-1 border-line-subtle text-ink-muted'
-              "
+              class="chip-btn py-0.5 px-2"
+              :class="showExclude ? 'chip-active' : 'chip-inactive'"
+              :aria-pressed="showExclude"
               @click="showExclude = !showExclude"
             >
               排除條件
@@ -246,12 +243,14 @@ function quickSelectDomain(event: Event): void {
           </div>
         </div>
         <input
+          id="filter-filename-include"
           v-model="filenameIncludeInput"
           type="text"
-          class="input-field font-mono"
+          class="input-field"
+          :class="mediaStore.filter.filenameUseRegex ? 'font-mono' : 'font-sans'"
           :placeholder="mediaStore.filter.filenameUseRegex ? '包含 Regex，例如 ^IMG_\\d+' : '包含檔名關鍵字...'"
         />
-        <p v-if="mediaStore.filterErrors.filenameInclude" class="text-[10px] text-danger m-0">
+        <p v-if="mediaStore.filterErrors.filenameInclude" class="text-[11px] text-danger">
           Regex 錯誤：{{ mediaStore.filterErrors.filenameInclude }}
         </p>
 
@@ -259,23 +258,27 @@ function quickSelectDomain(event: Event): void {
           <input
             v-model="filenameExcludeInput"
             type="text"
-            class="input-field font-mono"
+            class="input-field"
+            :class="mediaStore.filter.filenameUseRegex ? 'font-mono' : 'font-sans'"
             placeholder="排除檔名關鍵字或 Regex..."
+            aria-label="排除檔名關鍵字"
           />
-          <p v-if="mediaStore.filterErrors.filenameExclude" class="text-[10px] text-danger m-0">
+          <p v-if="mediaStore.filterErrors.filenameExclude" class="text-[11px] text-danger">
             Regex 錯誤：{{ mediaStore.filterErrors.filenameExclude }}
           </p>
         </template>
       </div>
 
       <!-- URL & Domain Filter -->
-      <div class="space-y-1">
+      <div class="space-y-1.5">
         <div class="flex items-center justify-between gap-2">
-          <label class="text-[11px] text-ink-secondary font-medium">來源網址 / 網域</label>
-          <div class="flex items-center gap-1">
+          <label for="filter-url-include" class="text-xs text-ink-primary font-medium">
+            來源網址 / 網域
+          </label>
+          <div class="flex items-center gap-1.5">
             <select
               v-if="mediaStore.domainCounts.length > 0"
-              class="bg-surface-1 border border-line-subtle rounded px-1.5 py-0.5 text-[10px] font-mono text-ink-secondary max-w-36"
+              class="bg-surface-1 border border-line-strong rounded-md px-2 py-1 text-[11px] text-ink-primary max-w-40 hover:border-ink-muted focus:border-accent focus:outline-none transition-colors"
               :value="mediaStore.domainCounts.some((d) => d.domain === urlIncludeInput) ? urlIncludeInput : ''"
               aria-label="網域快速篩選"
               @change="quickSelectDomain"
@@ -287,12 +290,9 @@ function quickSelectDomain(event: Event): void {
             </select>
             <button
               type="button"
-              class="px-1.5 py-0.5 rounded text-[10px] font-mono border cursor-pointer"
-              :class="
-                mediaStore.filter.urlUseRegex
-                  ? 'bg-accent/18 border-accent text-accent'
-                  : 'bg-surface-1 border-line-subtle text-ink-muted'
-              "
+              class="chip-btn py-0.5 px-2 font-mono"
+              :class="mediaStore.filter.urlUseRegex ? 'chip-active' : 'chip-inactive'"
+              :aria-pressed="mediaStore.filter.urlUseRegex"
               title="URL 切換正規表達式"
               @click="mediaStore.filter.urlUseRegex = !mediaStore.filter.urlUseRegex"
             >
@@ -301,12 +301,14 @@ function quickSelectDomain(event: Event): void {
           </div>
         </div>
         <input
+          id="filter-url-include"
           v-model="urlIncludeInput"
           type="text"
-          class="input-field font-mono"
+          class="input-field"
+          :class="mediaStore.filter.urlUseRegex ? 'font-mono' : 'font-sans'"
           :placeholder="mediaStore.filter.urlUseRegex ? '包含 URL Regex...' : '包含網址或網域關鍵字...'"
         />
-        <p v-if="mediaStore.filterErrors.urlInclude" class="text-[10px] text-danger m-0">
+        <p v-if="mediaStore.filterErrors.urlInclude" class="text-[11px] text-danger">
           Regex 錯誤：{{ mediaStore.filterErrors.urlInclude }}
         </p>
 
@@ -314,88 +316,92 @@ function quickSelectDomain(event: Event): void {
           <input
             v-model="urlExcludeInput"
             type="text"
-            class="input-field font-mono"
+            class="input-field"
+            :class="mediaStore.filter.urlUseRegex ? 'font-mono' : 'font-sans'"
             placeholder="排除網址關鍵字或 Regex..."
+            aria-label="排除網址關鍵字"
           />
-          <p v-if="mediaStore.filterErrors.urlExclude" class="text-[10px] text-danger m-0">
+          <p v-if="mediaStore.filterErrors.urlExclude" class="text-[11px] text-danger">
             Regex 錯誤：{{ mediaStore.filterErrors.urlExclude }}
           </p>
         </template>
       </div>
 
       <!-- Source Tabs Filter (shown when multiple tabs were scanned) -->
-      <div v-if="mediaStore.scannedTabIds.length > 1" class="space-y-1">
-        <span class="text-[11px] text-ink-secondary font-medium">來源分頁</span>
-        <div class="flex flex-wrap gap-1">
+      <div v-if="mediaStore.scannedTabIds.length > 1" class="space-y-1.5">
+        <span class="text-xs text-ink-primary font-medium block">來源分頁</span>
+        <div class="grid grid-cols-2 gap-1.5">
           <button
             v-for="tid in mediaStore.scannedTabIds"
             :key="tid"
             type="button"
-            class="px-2 py-0.5 rounded text-[10px] border max-w-44 truncate cursor-pointer"
+            class="chip-btn justify-start w-full min-w-0 px-2 py-1 text-[11px]"
             :class="
               mediaStore.filter.tabIds.includes(tid)
-                ? 'bg-info/18 border-info text-info'
-                : 'bg-surface-1 border-line-subtle text-ink-secondary'
+                ? 'bg-info/18 border-info text-ink-primary font-semibold'
+                : 'chip-inactive'
             "
+            :aria-pressed="mediaStore.filter.tabIds.includes(tid)"
             :title="mediaStore.scannedTabLookup.get(tid)?.title"
             @click="mediaStore.toggleTabFilter(tid)"
           >
-            {{ mediaStore.scannedTabLookup.get(tid)?.title || `Tab #${tid}` }}
+            <span class="truncate">
+              {{ formatTabChipLabel(mediaStore.scannedTabLookup.get(tid)?.title, tid) }}
+            </span>
           </button>
         </div>
       </div>
 
       <!-- Dimension & Restricted Quick Controls -->
-      <div class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-line-subtle/60">
-        <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-line-subtle">
+        <div class="flex items-center gap-2.5">
           <button
             type="button"
-            class="px-2 py-0.5 rounded text-[10px] border cursor-pointer"
-            :class="
-              isSmallHidden
-                ? 'bg-accent/18 border-accent text-accent'
-                : 'bg-surface-1 border-line-subtle text-ink-secondary'
-            "
+            class="chip-btn py-1 px-2.5"
+            :class="isSmallHidden ? 'chip-active' : 'chip-inactive'"
+            :aria-pressed="isSmallHidden"
             @click="toggleHideSmallIcons"
           >
             隱藏小圖 &lt; 100px
           </button>
 
-          <label class="flex items-center gap-1 text-[10px] text-ink-secondary cursor-pointer">
+          <label class="flex items-center gap-1.5 text-xs text-ink-secondary hover:text-ink-primary cursor-pointer">
             <input
               v-model="mediaStore.filter.hideRestricted"
               type="checkbox"
-              class="accent-accent"
+              class="w-3.5 h-3.5 accent-accent cursor-pointer"
             />
             <span>隱藏受限串流</span>
           </label>
         </div>
 
-        <div class="flex items-center gap-1 text-[10px] font-mono text-ink-muted">
-          <span>W≥</span>
+        <div class="flex items-center gap-1.5 text-[11px] font-mono text-ink-secondary">
+          <label for="filter-min-width" class="text-ink-secondary">W≥</label>
           <input
+            id="filter-min-width"
             v-model.number="mediaStore.filter.minWidth"
             type="number"
             min="0"
             placeholder="0"
-            class="w-13 rounded bg-surface-1 border border-line-subtle px-1.5 py-0.5 text-[10px] text-ink-primary"
+            class="w-15 rounded-md bg-surface-1 border border-line-strong px-2 py-1 text-xs font-mono text-ink-primary placeholder:text-ink-muted focus:border-accent focus:outline-none"
           />
-          <span>H≥</span>
+          <label for="filter-min-height" class="text-ink-secondary">H≥</label>
           <input
+            id="filter-min-height"
             v-model.number="mediaStore.filter.minHeight"
             type="number"
             min="0"
             placeholder="0"
-            class="w-13 rounded bg-surface-1 border border-line-subtle px-1.5 py-0.5 text-[10px] text-ink-primary"
+            class="w-15 rounded-md bg-surface-1 border border-line-strong px-2 py-1 text-xs font-mono text-ink-primary placeholder:text-ink-muted focus:border-accent focus:outline-none"
           />
         </div>
       </div>
 
       <!-- Filter Presets Row -->
-      <div class="pt-2 border-t border-line-subtle/60 space-y-1.5">
-        <div class="flex items-center gap-1.5">
+      <div class="pt-2 border-t border-line-subtle space-y-2">
+        <div class="flex items-center gap-2">
           <select
-            class="input-field py-1 text-[11px] flex-1"
+            class="input-field py-1.5 text-xs flex-1"
             value=""
             aria-label="套用篩選預設集"
             @change="handleApplyPreset"
@@ -409,7 +415,8 @@ function quickSelectDomain(event: Event): void {
           </select>
           <button
             type="button"
-            class="btn-secondary px-2 py-1 text-[10px] shrink-0"
+            class="btn-secondary px-2.5 py-1.5 text-xs shrink-0"
+            :aria-expanded="showSavePreset"
             @click="showSavePreset = !showSavePreset"
           >
             <span class="i-lucide-bookmark-plus text-xs" />
@@ -417,15 +424,16 @@ function quickSelectDomain(event: Event): void {
           </button>
         </div>
 
-        <div v-if="showSavePreset" class="flex items-center gap-1.5">
+        <div v-if="showSavePreset" class="flex items-center gap-2">
           <input
             v-model="presetNameInput"
             type="text"
-            class="input-field py-1 flex-1"
+            class="input-field py-1.5 flex-1"
             placeholder="輸入預設集名稱，例如：高畫質 JPG"
+            aria-label="預設集名稱"
             @keydown.enter="handleSavePreset"
           />
-          <button type="button" class="btn-primary py-1 px-2.5 text-[10px]" @click="handleSavePreset">
+          <button type="button" class="btn-primary py-1.5 px-3 text-xs" @click="handleSavePreset">
             儲存
           </button>
         </div>
