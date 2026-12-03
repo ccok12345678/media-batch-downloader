@@ -1,6 +1,6 @@
 # 媒體批次下載 Chrome Extension 開發計畫
 
-> **文件版本**：v1.1  
+> **文件版本**：v1.2  
 > **目標平台**：Google Chrome（Manifest V3，建議最低版本 Chrome 116+ 以完整支援 Side Panel 與現代 Web API）  
 > **核心定位**：支援單分頁與多分頁的圖片／影片探測、多維度篩選、批次命名、自訂下載路徑與即時進度追蹤的瀏覽器擴充功能。
 
@@ -27,8 +27,8 @@
 ### 2.1 推薦技術棧
 
 - **核心語言**：TypeScript（嚴格模式，確保訊息協定與狀態結構一致）
-- **建置工具**：Vite + `@vitejs/plugin-vue` + `@crxjs/vite-plugin`（或自訂多入口 Vite Build；全面預編譯 `.vue` SFC 以符合 MV3 CSP 規範）
-- **UI 框架**：Vue 3（Composition API + `<script setup lang="ts">`）+ Pinia（狀態管理）+ Tailwind CSS + 虛擬捲動列表（`@tanstack/vue-virtual`，流暢渲染數百張以上縮圖）
+- **建置工具**：Vite + `@vitejs/plugin-vue` + `unocss`（UnoCSS Vite Plugin）+ `@crxjs/vite-plugin`（或自訂多入口 Vite Build；全面預編譯 `.vue` SFC 與靜態輸出 CSS 以符合 MV3 CSP 規範）
+- **UI 框架**：Vue 3（Composition API + `<script setup lang="ts">`）+ UnoCSS（可搭配 `presetUno` / `presetIcons`）+ Pinia（狀態管理）+ 虛擬捲動列表（`@tanstack/vue-virtual`，流暢渲染數百張以上縮圖）
 - **測試框架**：Vitest（核心純邏輯與 Vue Composables／元件單元測試）+ Playwright（擴充功能端對端載入驗證）
 - **UI 呈現型態**：**Side Panel（側邊欄）為主 + Options Page（獨立設定頁）**
   - *選型理由*：Popup 點擊外部即關閉且寬度受限，不適合瀏覽大量縮圖、調整篩選條件、檢視批次命名預覽與持續監看下載進度；Side Panel 可常駐於視窗側邊並跨分頁保留狀態。
@@ -98,6 +98,7 @@ downloader-extension/
 ├── DEVELOPMENT_PLAN.md
 ├── package.json
 ├── tsconfig.json
+├── uno.config.ts
 └── vite.config.ts
 ```
 
@@ -426,7 +427,7 @@ export interface DownloadTask {
 ## 7. 分階段開發里程碑（Roadmap）
 
 ### Phase 1：專案骨架與單分頁最小可行版本（MVP）
-- 初始化 Vue 3 + TypeScript + Vite（`@vitejs/plugin-vue`、Pinia、Tailwind CSS）MV3 建置環境與實體圖檔（16/48/128px）
+- 初始化 Vue 3 + TypeScript + Vite（`@vitejs/plugin-vue`、UnoCSS、Pinia）MV3 建置環境與實體圖檔（16/48/128px）
 - 完成 `manifest.json`、Side Panel 開啟設定（`setPanelBehavior`）與基本 UI 殼層
 - 實作 `media-extractor.ts`（擷取 `<img>` 與 `<video>` 基本來源）
 - 打通 Side Panel → Service Worker → `chrome.downloads.download` 單檔下載流程
