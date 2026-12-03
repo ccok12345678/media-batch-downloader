@@ -15,7 +15,7 @@ Media Batch Downloader 讓你從目前分頁或多個已開啟的瀏覽器分頁
 
 主要功能：
 單分頁與多分頁掃描 — 自由選擇僅掃描目前分頁，或同時勾選多個分頁並自動去除重複資源，跳過系統保護頁面。
-智慧媒體探測 — 自動找出高解析度圖片、延遲載入圖片、頁面背景圖、影片與影片封面，並清楚標示無法直接下載的受保護串流。
+智慧媒體探測 — 自動找出高解析度圖片、延遲載入圖片、頁面背景圖、影片與影片封面，自動偵測網頁播放的 HLS 串流並支援前端無損合併為標準 MP4 下載。
 多維度即時篩選 — 依媒體類型（圖片／影片）、檔案格式（JPG、PNG、WEBP、MP4 等）、來源分頁、網址／網域、檔名關鍵字或正規表達式與最小尺寸快速篩選，並可儲存常用篩選預設集。
 批次重新命名與即時預覽 — 支援套用命名規則（原檔名、補零流水號、分頁標題、網域、日期、解析度）、尋找取代、前綴／後綴與大小寫轉換，下載前提供對照預覽與單筆手動微調，自動清理非法字元並防止撞名。
 彈性下載位置 — 可設定全域預設子資料夾，每次下載前亦能單獨指定本次儲存子資料夾或從最近路徑快選而不影響預設值；進階模式更可指定電腦中的任意本機資料夾。
@@ -77,6 +77,8 @@ Chinese (Traditional)
 | `storage` | permissions | Required to persist user preferences (default download subfolder, default rename template, concurrency limit, scan preferences) via browser sync storage, store filter presets and recent folder history locally, and maintain active download queue state across background restarts. |
 | `sidePanel` | permissions | Required to open and display the persistent side panel workspace when clicking the toolbar icon so users can browse thumbnails, adjust filters, preview filenames, and monitor batch downloads alongside their web pages. |
 | `notifications` | permissions | Required to display an optional desktop notification (controllable in settings) when a batch download finishes or encounters failed items while the side panel is closed. |
+| `webRequest` | permissions | Used in read-only observation mode to detect HLS (`.m3u8`) playlist requests initiated by video players on the page so users can download non-DRM HLS streams as merged MP4 files. |
+| `declarativeNetRequest` | permissions | Used to attach temporary session-scoped `Referer` and `Origin` headers strictly to extension-initiated HLS segment fetches (`tabIds: [-1]`) so anti-hotlink protected video segments download reliably without affecting normal web browsing. |
 | `<all_urls>` | host_permissions | Users expect to scan and batch-download images and videos from any website they visit (such as photography portfolios, design references, documentation, or personal media galleries), including multiple open tabs initiated from the side panel where `activeTab` does not grant access. Scripts are injected strictly on demand when the user clicks Scan or Retry. |
 
 ---
@@ -188,7 +190,7 @@ pnpm package
 
 ### Known Issues / Limitations
 - System pages (`chrome://`, `chrome-extension://`, `about:`, `edge://`) and Chrome Web Store pages cannot be scanned due to browser security restrictions; the UI skips them safely with a clear notice.
-- Protected or segmented streams (`blob:`, `.m3u8`, `.mpd`, DRM-encrypted media) are detected and marked as restricted rather than failing silently.
+- Non-DRM HLS (`.m3u8`) streams (MPEG-TS, fMP4, AES-128 encrypted, and separate video/audio renditions) are detected automatically and remuxed locally in the browser into standard `.mp4` files. DRM-protected streams (`SAMPLE-AES` / FairPlay / Widevine), DASH (`.mpd`), and raw `blob:` sources without a detected `.m3u8` playlist remain marked as restricted rather than failing silently.
 - Standard download mode saves files relative to Chrome's configured Downloads folder per Chrome's download API sandbox rules; users needing arbitrary local folders can opt into the Local Folder mode.
 
 ### Pre-Submission Checklist

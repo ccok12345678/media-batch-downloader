@@ -30,7 +30,9 @@
     "downloads",
     "storage",
     "sidePanel",
-    "notifications"
+    "notifications",
+    "webRequest",
+    "declarativeNetRequest"
   ],
   "host_permissions": [
     "<all_urls>"

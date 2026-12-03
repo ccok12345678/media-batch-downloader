@@ -18,6 +18,8 @@ export interface MediaItem {
   domain: string;
   previewUrl?: string;
   sourceTag?: string;
+  streamType?: 'hls';
+  hlsReferer?: string;
   restricted?: boolean;
   restrictionReason?: string;
 }
@@ -30,10 +32,20 @@ export interface ExtractedRawMedia {
   mimeType?: string;
   previewUrl?: string;
   sourceTag?: string;
+  streamType?: 'hls';
+  hlsReferer?: string;
   restricted?: boolean;
   restrictionReason?: string;
   /** True when url has already been passed through normalizeUrl() */
   normalized?: boolean;
+}
+
+export interface CapturedHlsStream {
+  url: string;
+  tabId: number;
+  initiator?: string;
+  mimeType?: string;
+  capturedAt: number;
 }
 
 export interface ScannableTab {
@@ -208,6 +220,26 @@ export type ExtensionMessage =
     }
   | {
       type: 'GET_QUEUE_STATE';
+    }
+  | {
+      type: 'SET_HLS_REFERER_RULE';
+      payload: {
+        ruleId: number;
+        domains: string[];
+        referer: string;
+      };
+    }
+  | {
+      type: 'CLEAR_HLS_REFERER_RULE';
+      payload: {
+        ruleId: number;
+      };
+    }
+  | {
+      type: 'GET_CAPTURED_HLS_STREAMS';
+      payload?: {
+        tabId?: number;
+      };
     };
 
 export interface MessageResponse<T = unknown> {

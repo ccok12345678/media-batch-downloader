@@ -1,8 +1,11 @@
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
-import type { DownloadQueueState, DownloadTask } from '@/shared/types';
+import type { ConflictAction, DownloadQueueState, DownloadTask } from '@/shared/types';
 import { STORAGE_KEYS } from '@/shared/storage';
-import { sendRuntimeMessage } from './mediaStore';
+import { downloadAndMuxHls, type HlsDownloadPhase } from '@/shared/hls/hls-downloader';
+import { writeChunksToLocalDirectory } from '@/shared/fs-access';
+import { extractDomain } from '@/shared/url-utils';
+import { sendRuntimeMessage } from '../utils/runtime';
 
 interface LiveProgressSample {
   bytesReceived: number;
@@ -11,15 +14,82 @@ interface LiveProgressSample {
   sampledAt: number;
 }
 
+export interface HlsUiTask extends DownloadTask {
+  isHls: true;
+  hlsPhase?: HlsDownloadPhase;
+  hlsDetail?: string;
+  hlsPercent?: number;
+  completedSegments?: number;
+  totalSegments?: number;
+  hlsReferer?: string;
+  variantUri?: string;
+  saveAs?: boolean;
+  localFsWrittenPath?: string;
+}
+
+export type AnyDownloadTask = DownloadTask | HlsUiTask;
+
+export function isHlsTask(task: AnyDownloadTask): task is HlsUiTask {
+  return (task as HlsUiTask).isHls === true;
+}
+
+export interface EnqueueHlsInput {
+  mediaId: string;
+  url: string;
+  targetRelativePath: string;
+  conflictAction: ConflictAction;
+  sourceTabId?: number;
+  hlsReferer?: string;
+  variantUri?: string;
+  saveAs?: boolean;
+  localDirHandle?: FileSystemDirectoryHandle | null;
+}
+
+interface HlsRuntimeController {
+  abort: AbortController;
+  paused: boolean;
+  resumeWaiters: Array<() => void>;
+  localDirHandle?: FileSystemDirectoryHandle | null;
+  ruleId: number;
+}
+
+const HLS_MAX_CONCURRENT_JOBS = 2;
+let nextRuleSeq = 1;
+
+function buildRuleDomains(url: string, variantUri?: string): string[] {
+  const domains = new Set<string>();
+  const addHost = (raw?: string): void => {
+    if (!raw) return;
+    const host = extractDomain(raw);
+    if (!host || host === 'data-url') return;
+    domains.add(host);
+    // Also add parent eTLD+1 candidate (last 2 labels) so sibling CDN subdomains get Referer too
+    const parts = host.split('.');
+    if (parts.length >= 3) {
+      domains.add(parts.slice(-2).join('.'));
+    }
+  };
+  addHost(url);
+  addHost(variantUri);
+  return Array.from(domains);
+}
+
 export const useDownloadStore = defineStore('downloads', () => {
-  const tasks = ref<DownloadTask[]>([]);
+  const chromeTasks = ref<DownloadTask[]>([]);
+  const hlsTasks = ref<HlsUiTask[]>([]);
   const concurrency = ref(3);
   const statusFilter = ref<'all' | 'active' | 'failed' | 'completed'>('all');
   const liveSamples = ref<Record<string, LiveProgressSample>>({});
   const isBusy = ref(false);
 
+  const hlsControllers = new Map<string, HlsRuntimeController>();
+  const pendingBlobUrls = new Map<number, string>();
+
   let pollTimer: number | null = null;
   let storageListenerBound = false;
+  let downloadChangeListenerBound = false;
+
+  const tasks = computed<AnyDownloadTask[]>(() => [...hlsTasks.value, ...chromeTasks.value]);
 
   const counts = computed(() => {
     let completed = 0;
@@ -57,11 +127,15 @@ export const useDownloadStore = defineStore('downloads', () => {
       if (t.status === 'completed') {
         sumFraction += 1;
       } else if (t.status === 'downloading' || t.status === 'paused') {
-        const live = liveSamples.value[t.taskId];
-        const received = live?.bytesReceived ?? t.bytesReceived;
-        const total = live?.totalBytes ?? t.totalBytes;
-        if (total > 0) {
-          sumFraction += Math.min(1, received / total);
+        if (isHlsTask(t)) {
+          sumFraction += Math.min(1, (t.hlsPercent ?? 0) / 100);
+        } else {
+          const live = liveSamples.value[t.taskId];
+          const received = live?.bytesReceived ?? t.bytesReceived;
+          const total = live?.totalBytes ?? t.totalBytes;
+          if (total > 0) {
+            sumFraction += Math.min(1, received / total);
+          }
         }
       }
     }
@@ -72,7 +146,11 @@ export const useDownloadStore = defineStore('downloads', () => {
     let sum = 0;
     for (const t of tasks.value) {
       if (t.status === 'downloading') {
-        sum += liveSamples.value[t.taskId]?.speedBps ?? 0;
+        if (isHlsTask(t)) {
+          sum += t.speedBps ?? 0;
+        } else {
+          sum += liveSamples.value[t.taskId]?.speedBps ?? 0;
+        }
       }
     }
     return sum;
@@ -83,7 +161,15 @@ export const useDownloadStore = defineStore('downloads', () => {
     if (speed <= 0) return null;
     let remainingBytes = 0;
     for (const t of tasks.value) {
-      if (t.status === 'downloading') {
+      if (t.status !== 'downloading') continue;
+      if (isHlsTask(t)) {
+        const doneSeg = t.completedSegments ?? 0;
+        const totalSeg = t.totalSegments ?? 0;
+        if (doneSeg > 0 && totalSeg > doneSeg && t.bytesReceived > 0) {
+          const estTotal = (t.bytesReceived / doneSeg) * totalSeg;
+          remainingBytes += Math.max(0, estTotal - t.bytesReceived);
+        }
+      } else {
         const live = liveSamples.value[t.taskId];
         const received = live?.bytesReceived ?? t.bytesReceived;
         const total = live?.totalBytes ?? t.totalBytes;
@@ -112,13 +198,13 @@ export const useDownloadStore = defineStore('downloads', () => {
   });
 
   function applyQueueState(state: DownloadQueueState): void {
-    tasks.value = state.tasks;
+    chromeTasks.value = state.tasks;
     concurrency.value = state.concurrency;
     ensurePollingLifecycle();
   }
 
   async function pollInProgressDownloads(): Promise<void> {
-    const activeTasks = tasks.value.filter(
+    const activeTasks = chromeTasks.value.filter(
       (t) => t.status === 'downloading' && typeof t.chromeDownloadId === 'number'
     );
     if (activeTasks.length === 0) {
@@ -178,7 +264,7 @@ export const useDownloadStore = defineStore('downloads', () => {
   }
 
   function ensurePollingLifecycle(): void {
-    const hasDownloading = tasks.value.some((t) => t.status === 'downloading');
+    const hasDownloading = chromeTasks.value.some((t) => t.status === 'downloading');
     if (hasDownloading) startPolling();
     else stopPolling();
   }
@@ -189,6 +275,17 @@ export const useDownloadStore = defineStore('downloads', () => {
       chrome.storage.onChanged.addListener((changes, areaName) => {
         if (areaName === 'session' && changes[STORAGE_KEYS.DOWNLOAD_QUEUE]?.newValue) {
           applyQueueState(changes[STORAGE_KEYS.DOWNLOAD_QUEUE].newValue as DownloadQueueState);
+        }
+      });
+    }
+    if (!downloadChangeListenerBound && chrome.downloads?.onChanged) {
+      downloadChangeListenerBound = true;
+      chrome.downloads.onChanged.addListener((delta) => {
+        const blobUrl = pendingBlobUrls.get(delta.id);
+        if (!blobUrl) return;
+        if (delta.state?.current === 'complete' || delta.state?.current === 'interrupted') {
+          URL.revokeObjectURL(blobUrl);
+          pendingBlobUrls.delete(delta.id);
         }
       });
     }
@@ -206,12 +303,298 @@ export const useDownloadStore = defineStore('downloads', () => {
     }
   }
 
+  function pumpHlsQueue(): void {
+    const runningCount = hlsTasks.value.filter((t) => t.status === 'downloading').length;
+    const slots = Math.max(0, HLS_MAX_CONCURRENT_JOBS - runningCount);
+    if (slots === 0) return;
+
+    const queued = hlsTasks.value.filter((t) => t.status === 'queued').slice(0, slots);
+    for (const task of queued) {
+      void executeHlsTask(task);
+    }
+  }
+
+  async function executeHlsTask(task: HlsUiTask): Promise<void> {
+    const existingCtrl = hlsControllers.get(task.taskId);
+    const localDirHandle = existingCtrl?.localDirHandle ?? null;
+    const ruleId = 90_000 + (nextRuleSeq++ % 4000);
+    const abort = new AbortController();
+    const ctrl: HlsRuntimeController = {
+      abort,
+      paused: false,
+      resumeWaiters: [],
+      localDirHandle,
+      ruleId,
+    };
+    hlsControllers.set(task.taskId, ctrl);
+
+    task.status = 'downloading';
+    task.error = undefined;
+    task.bytesReceived = 0;
+    task.totalBytes = 0;
+    task.speedBps = 0;
+    task.hlsPhase = 'probing';
+    task.hlsPercent = 0;
+    task.hlsDetail = '正在解析 HLS 播放清單…';
+
+    const waitIfPaused = async (): Promise<void> => {
+      if (!ctrl.paused) return;
+      await new Promise<void>((resolve) => {
+        ctrl.resumeWaiters.push(resolve);
+      });
+    };
+
+    let refererRuleInstalled = false;
+    try {
+      if (task.hlsReferer) {
+        const domains = buildRuleDomains(task.url, task.variantUri);
+        if (domains.length > 0) {
+          await sendRuntimeMessage({
+            type: 'SET_HLS_REFERER_RULE',
+            payload: {
+              ruleId,
+              domains,
+              referer: task.hlsReferer,
+            },
+          }).catch(() => {});
+          refererRuleInstalled = true;
+        }
+      }
+
+      const result = await downloadAndMuxHls({
+        playlistUrl: task.url,
+        variantUri: task.variantUri,
+        concurrency: Math.max(3, Math.min(8, concurrency.value * 2)),
+        signal: abort.signal,
+        waitIfPaused,
+        onProgress: (p) => {
+          task.hlsPhase = p.phase;
+          task.hlsDetail = p.detail;
+          task.completedSegments = p.completedSegments;
+          task.totalSegments = p.totalSegments;
+          task.bytesReceived = p.bytesReceived;
+          task.speedBps = p.speedBps;
+          task.hlsPercent = p.percent;
+        },
+      });
+
+      if (abort.signal.aborted) {
+        task.status = 'cancelled';
+        return;
+      }
+
+      task.hlsPhase = 'saving';
+      task.hlsPercent = 98;
+      task.hlsDetail = '正在儲存 MP4 檔案…';
+      task.totalBytes = result.mp4.totalBytes;
+
+      if (ctrl.localDirHandle) {
+        const written = await writeChunksToLocalDirectory(
+          ctrl.localDirHandle,
+          task.targetRelativePath,
+          result.mp4.parts,
+          'mp4'
+        );
+        task.localFsWrittenPath = written.finalPath;
+        task.bytesReceived = written.bytesWritten;
+        task.totalBytes = written.bytesWritten;
+      } else {
+        const blob = result.mp4.toBlob();
+        const blobUrl = URL.createObjectURL(blob);
+        try {
+          const downloadId = await chrome.downloads.download({
+            url: blobUrl,
+            filename: task.targetRelativePath,
+            conflictAction: task.conflictAction,
+            saveAs: Boolean(task.saveAs),
+          });
+          task.chromeDownloadId = downloadId;
+          pendingBlobUrls.set(downloadId, blobUrl);
+          // Safety cleanup in case onChanged never fires (e.g. side panel stays open long)
+          window.setTimeout(() => {
+            if (pendingBlobUrls.get(downloadId) === blobUrl) {
+              URL.revokeObjectURL(blobUrl);
+              pendingBlobUrls.delete(downloadId);
+            }
+          }, 10 * 60 * 1000);
+        } catch (dlErr) {
+          URL.revokeObjectURL(blobUrl);
+          throw dlErr;
+        }
+        task.bytesReceived = result.mp4.totalBytes;
+      }
+
+      task.status = 'completed';
+      task.hlsPercent = 100;
+      task.speedBps = 0;
+      task.hlsDetail = `已完成合併（${result.segmentCount} 分片${result.isEncrypted ? ' · AES-128' : ''}）`;
+      task.completedAt = Date.now();
+    } catch (err) {
+      if (abort.signal.aborted || (err as { name?: string })?.name === 'AbortError') {
+        task.status = 'cancelled';
+        task.hlsDetail = '已取消';
+      } else {
+        task.status = 'failed';
+        task.error = err instanceof Error ? err.message : String(err);
+        task.hlsDetail = '合併失敗';
+      }
+      task.speedBps = 0;
+    } finally {
+      if (refererRuleInstalled) {
+        await sendRuntimeMessage({
+          type: 'CLEAR_HLS_REFERER_RULE',
+          payload: { ruleId },
+        }).catch(() => {});
+      }
+      pumpHlsQueue();
+    }
+  }
+
+  function enqueueHlsDownload(input: EnqueueHlsInput): HlsUiTask {
+    const batchId = `hls_batch_${Date.now()}`;
+    const taskId = `hls_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const task: HlsUiTask = {
+      taskId,
+      batchId,
+      mediaId: input.mediaId,
+      url: input.url,
+      sourceTabId: input.sourceTabId,
+      targetRelativePath: input.targetRelativePath,
+      conflictAction: input.conflictAction,
+      status: 'queued',
+      bytesReceived: 0,
+      totalBytes: 0,
+      speedBps: 0,
+      createdAt: Date.now(),
+      isHls: true,
+      hlsPhase: 'probing',
+      hlsPercent: 0,
+      hlsDetail: '等待開始…',
+      hlsReferer: input.hlsReferer,
+      variantUri: input.variantUri,
+      saveAs: input.saveAs,
+    };
+
+    if (input.localDirHandle) {
+      hlsControllers.set(taskId, {
+        abort: new AbortController(),
+        paused: false,
+        resumeWaiters: [],
+        localDirHandle: input.localDirHandle,
+        ruleId: 0,
+      });
+    }
+
+    hlsTasks.value = [task, ...hlsTasks.value];
+    pumpHlsQueue();
+    return task;
+  }
+
+  function enqueueHlsBatch(inputs: EnqueueHlsInput[]): HlsUiTask[] {
+    const created: HlsUiTask[] = [];
+    for (const input of inputs) {
+      created.push(enqueueHlsDownload(input));
+    }
+    return created;
+  }
+
+  function controlHlsTasks(payload: {
+    action: 'pause' | 'resume' | 'cancel' | 'retry' | 'retry_via_tab' | 'clear_completed' | 'show';
+    taskId?: string;
+    all?: boolean;
+  }): boolean {
+    const { action, taskId, all } = payload;
+
+    if (action === 'clear_completed') {
+      const kept: HlsUiTask[] = [];
+      for (const t of hlsTasks.value) {
+        if (t.status === 'completed' || t.status === 'cancelled') {
+          hlsControllers.delete(t.taskId);
+        } else {
+          kept.push(t);
+        }
+      }
+      hlsTasks.value = kept;
+      return false; // Also clear chrome completed tasks
+    }
+
+    const targets = all
+      ? hlsTasks.value
+      : taskId
+        ? hlsTasks.value.filter((t) => t.taskId === taskId)
+        : [];
+
+    if (targets.length === 0) return false;
+
+    for (const task of targets) {
+      const ctrl = hlsControllers.get(task.taskId);
+      if (action === 'pause') {
+        if (task.status === 'downloading') {
+          if (ctrl) ctrl.paused = true;
+          task.status = 'paused';
+          task.speedBps = 0;
+        } else if (task.status === 'queued') {
+          task.status = 'paused';
+        }
+      } else if (action === 'resume') {
+        if (task.status === 'paused') {
+          if (ctrl && ctrl.paused) {
+            ctrl.paused = false;
+            task.status = 'downloading';
+            const waiters = ctrl.resumeWaiters.splice(0);
+            for (const wake of waiters) wake();
+          } else {
+            task.status = 'queued';
+          }
+        }
+      } else if (action === 'cancel') {
+        if (task.status === 'downloading' || task.status === 'paused' || task.status === 'queued') {
+          if (ctrl) {
+            ctrl.paused = false;
+            ctrl.abort.abort();
+            const waiters = ctrl.resumeWaiters.splice(0);
+            for (const wake of waiters) wake();
+          }
+          task.status = 'cancelled';
+          task.speedBps = 0;
+        }
+      } else if (action === 'retry') {
+        if (task.status === 'failed' || task.status === 'cancelled') {
+          task.status = 'queued';
+          task.error = undefined;
+          task.hlsPercent = 0;
+          task.bytesReceived = 0;
+          task.totalBytes = 0;
+          task.completedSegments = 0;
+          task.totalSegments = 0;
+          task.hlsDetail = '等待重試…';
+        }
+      } else if (action === 'show' && typeof task.chromeDownloadId === 'number') {
+        try {
+          chrome.downloads.show(task.chromeDownloadId);
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    if (action === 'resume' || action === 'retry' || action === 'cancel') {
+      pumpHlsQueue();
+    }
+
+    // If single HLS task action, no need to forward to background download-manager
+    return !all && Boolean(taskId);
+  }
+
   async function sendControl(payload: {
     action: 'pause' | 'resume' | 'cancel' | 'retry' | 'retry_via_tab' | 'clear_completed' | 'show';
     taskId?: string;
     batchId?: string;
     all?: boolean;
   }): Promise<void> {
+    const handledExclusively = controlHlsTasks(payload);
+    if (handledExclusively) return;
+
     isBusy.value = true;
     try {
       const state = await sendRuntimeMessage<DownloadQueueState>({
@@ -224,12 +607,29 @@ export const useDownloadStore = defineStore('downloads', () => {
     }
   }
 
-  function getTaskMetrics(task: DownloadTask): {
+  function getTaskMetrics(task: AnyDownloadTask): {
     bytesReceived: number;
     totalBytes: number;
     percent: number | null;
     speedBps: number;
   } {
+    if (isHlsTask(task)) {
+      if (task.status === 'completed') {
+        return {
+          bytesReceived: task.bytesReceived,
+          totalBytes: task.totalBytes,
+          percent: 100,
+          speedBps: 0,
+        };
+      }
+      return {
+        bytesReceived: task.bytesReceived,
+        totalBytes: task.totalBytes,
+        percent: typeof task.hlsPercent === 'number' ? task.hlsPercent : null,
+        speedBps: task.status === 'downloading' ? (task.speedBps ?? 0) : 0,
+      };
+    }
+
     const live = liveSamples.value[task.taskId];
     const bytesReceived =
       task.status === 'downloading' && live ? live.bytesReceived : task.bytesReceived;
@@ -255,10 +655,18 @@ export const useDownloadStore = defineStore('downloads', () => {
 
   function dispose(): void {
     stopPolling();
+    for (const ctrl of hlsControllers.values()) {
+      ctrl.abort.abort();
+    }
+    for (const url of pendingBlobUrls.values()) {
+      URL.revokeObjectURL(url);
+    }
+    pendingBlobUrls.clear();
   }
 
   return {
     tasks,
+    hlsTasks,
     concurrency,
     statusFilter,
     isBusy,
@@ -269,6 +677,8 @@ export const useDownloadStore = defineStore('downloads', () => {
     filteredTasks,
     init,
     fetchQueueState,
+    enqueueHlsDownload,
+    enqueueHlsBatch,
     sendControl,
     getTaskMetrics,
     dispose,

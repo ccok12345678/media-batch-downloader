@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { useDownloadStore } from '../stores/downloadStore';
+import { isHlsTask, useDownloadStore } from '../stores/downloadStore';
 import type { DownloadTask } from '@/shared/types';
 
 const downloadStore = useDownloadStore();
@@ -202,6 +202,12 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
                 <span :class="statusMeta(task.status).icon" class="text-[11px]" />
                 <span>{{ statusMeta(task.status).label }}</span>
               </span>
+              <span
+                v-if="isHlsTask(task)"
+                class="px-1 py-0.5 rounded text-[9px] font-mono font-semibold bg-ok/15 text-ok border border-ok/35 shrink-0"
+              >
+                HLS→MP4
+              </span>
               <p
                 class="text-xs font-semibold text-ink-primary truncate"
                 :title="extractFilename(task.targetRelativePath)"
@@ -213,7 +219,12 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
               class="text-[11px] font-mono text-ink-muted truncate mt-1"
               :title="task.targetRelativePath"
             >
-              {{ task.targetRelativePath }}
+              <template v-if="isHlsTask(task) && task.hlsDetail">
+                {{ task.hlsDetail }} · {{ task.targetRelativePath }}
+              </template>
+              <template v-else>
+                {{ task.targetRelativePath }}
+              </template>
             </p>
           </div>
 
@@ -253,7 +264,7 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
             </button>
 
             <button
-              v-if="task.status === 'failed' && typeof task.sourceTabId === 'number'"
+              v-if="task.status === 'failed' && !isHlsTask(task) && typeof task.sourceTabId === 'number'"
               type="button"
               class="btn-secondary px-2 py-1 text-[11px] text-warn border-warn/50"
               title="若因防盜鏈 (403/Referer) 失敗，改由原分頁環境 fetch 轉存"

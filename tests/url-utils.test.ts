@@ -5,6 +5,7 @@ import {
   extractDomain,
   extractFilenameAndExt,
   hashString,
+  isHlsUrl,
   normalizeUrl,
   parseBestSrcsetUrl,
   resolveAbsoluteUrl,
@@ -70,9 +71,11 @@ describe('url-utils', () => {
     expect(checkTabScannable('https://unsplash.com/photos/123').scannable).toBe(true);
   });
 
-  it('flags blob and streaming manifest URLs as restricted', () => {
+  it('flags blob and DASH manifest URLs as restricted while allowing HLS m3u8 streams', () => {
     expect(detectMediaRestriction('blob:https://example.com/abc-123').restricted).toBe(true);
-    expect(detectMediaRestriction('https://cdn.example.com/live/stream.m3u8').restricted).toBe(true);
+    expect(detectMediaRestriction('https://cdn.example.com/live/stream.m3u8').restricted).toBe(false);
+    expect(isHlsUrl('https://cdn.example.com/live/stream.m3u8?token=abc')).toBe(true);
+    expect(isHlsUrl('https://cdn.example.com/playlist', 'application/vnd.apple.mpegurl')).toBe(true);
     expect(detectMediaRestriction('https://cdn.example.com/vod/manifest.mpd').restricted).toBe(true);
     expect(detectMediaRestriction('https://cdn.example.com/clip.mp4').restricted).toBe(false);
   });

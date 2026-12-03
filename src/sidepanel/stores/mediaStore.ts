@@ -3,13 +3,12 @@ import { computed, ref } from 'vue';
 import {
   SCAN_PORT_NAME,
   type BatchDownloadItemInput,
+  type CapturedHlsStream,
   type DownloadLocationConfig,
-  type ExtensionMessage,
   type FilterConfig,
   type FilterPreset,
   type MediaItem,
   type MediaType,
-  type MessageResponse,
   type RenameConfig,
   type ScannableTab,
   type ScanStreamEvent,
@@ -32,6 +31,7 @@ import {
   getUserSettings,
   recordRecentSubdir,
   saveFilterPresets,
+  STORAGE_KEYS,
 } from '@/shared/storage';
 import {
   clearDirectoryHandle,
@@ -41,17 +41,20 @@ import {
   pickLocalDirectory,
   streamUrlToLocalDirectory,
 } from '@/shared/fs-access';
+import { probeHlsPlaylist, type HlsProbeResult } from '@/shared/hls/hls-downloader';
+import { extractDomain, extractFilenameAndExt, hashString, isHlsUrl } from '@/shared/url-utils';
+import { sendRuntimeMessage } from '../utils/runtime';
+import { useDownloadStore } from './downloadStore';
 
-export async function sendRuntimeMessage<T>(message: ExtensionMessage): Promise<T> {
-  const response = (await chrome.runtime.sendMessage(message)) as MessageResponse<T> | undefined;
-  if (!response) {
-    throw new Error('擴充功能背景服務未回應，請稍後重試');
-  }
-  if (!response.ok) {
-    throw new Error(response.error || '操作失敗');
-  }
-  return response.data as T;
+export { sendRuntimeMessage };
+
+export interface HlsProbeState {
+  loading: boolean;
+  error?: string;
+  result?: HlsProbeResult;
 }
+
+let probeRuleSeq = 1;
 
 export const useMediaStore = defineStore('media', () => {
   const items = ref<MediaItem[]>([]);
@@ -108,6 +111,13 @@ export const useMediaStore = defineStore('media', () => {
   const isStartingBatch = ref(false);
   const downloadingIds = ref<Set<string>>(new Set());
   const statusToast = ref<{ type: 'ok' | 'error'; message: string } | null>(null);
+
+  // HLS quality probe cache & per-item selected variant URI
+  const hlsProbeMap = ref<Record<string, HlsProbeState>>({});
+  const selectedHlsVariant = ref<Record<string, string>>({});
+  let hlsStorageListener:
+    | ((changes: Record<string, chrome.storage.StorageChange>, areaName: string) => void)
+    | null = null;
 
   const filterResult = computed(() => filterMediaItems(items.value, filter.value));
   const filteredItems = computed(() => filterResult.value.items);
@@ -671,24 +681,180 @@ export const useMediaStore = defineStore('media', () => {
     selectedMediaIds.value = next;
   }
 
+  function isHlsMediaItem(item: MediaItem): boolean {
+    return item.streamType === 'hls' || isHlsUrl(item.url, item.mimeType);
+  }
+
+  function setSelectedHlsVariant(itemId: string, variantUri: string): void {
+    selectedHlsVariant.value = {
+      ...selectedHlsVariant.value,
+      [itemId]: variantUri,
+    };
+  }
+
+  async function inspectHlsVariants(item: MediaItem): Promise<HlsProbeResult | null> {
+    const existing = hlsProbeMap.value[item.id];
+    if (existing?.loading) return null;
+
+    hlsProbeMap.value = {
+      ...hlsProbeMap.value,
+      [item.id]: { loading: true },
+    };
+
+    const ruleId = 95_000 + (probeRuleSeq++ % 3000);
+    let ruleInstalled = false;
+    try {
+      const referer = item.hlsReferer || item.primaryTabUrl;
+      const host = extractDomain(item.url);
+      if (referer && host && host !== 'data-url') {
+        const parts = host.split('.');
+        const domains = parts.length >= 3 ? [host, parts.slice(-2).join('.')] : [host];
+        await sendRuntimeMessage({
+          type: 'SET_HLS_REFERER_RULE',
+          payload: { ruleId, domains, referer },
+        }).catch(() => {});
+        ruleInstalled = true;
+      }
+
+      const result = await probeHlsPlaylist(item.url);
+      hlsProbeMap.value = {
+        ...hlsProbeMap.value,
+        [item.id]: { loading: false, result },
+      };
+      if (result.isMaster && result.variants.length > 0 && !selectedHlsVariant.value[item.id]) {
+        selectedHlsVariant.value = {
+          ...selectedHlsVariant.value,
+          [item.id]: result.variants[0].uri,
+        };
+      }
+      return result;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      hlsProbeMap.value = {
+        ...hlsProbeMap.value,
+        [item.id]: { loading: false, error: msg },
+      };
+      showToast('error', `解析 HLS 清單失敗：${msg}`);
+      return null;
+    } finally {
+      if (ruleInstalled) {
+        await sendRuntimeMessage({
+          type: 'CLEAR_HLS_REFERER_RULE',
+          payload: { ruleId },
+        }).catch(() => {});
+      }
+    }
+  }
+
+  function bindLiveHlsWatcher(): void {
+    if (hlsStorageListener || !chrome.storage?.onChanged) return;
+    hlsStorageListener = (changes, areaName) => {
+      if (areaName !== 'session') return;
+      const changed = changes[STORAGE_KEYS.HLS_STREAM_CACHE]?.newValue as
+        | Record<string, CapturedHlsStream[]>
+        | undefined;
+      if (!changed || typeof changed !== 'object') return;
+
+      const relevantTabIds = new Set<number>(scannedTabIds.value);
+      if (relevantTabIds.size === 0 && activeTab.value) {
+        relevantTabIds.add(activeTab.value.id);
+      }
+      if (relevantTabIds.size === 0) return;
+
+      const existingUrls = new Set(items.value.map((i) => i.url));
+      const newItems: MediaItem[] = [];
+
+      for (const tabId of relevantTabIds) {
+        const capturedList = changed[String(tabId)];
+        if (!Array.isArray(capturedList) || capturedList.length === 0) continue;
+
+        const tabMeta = scannedTabLookup.value.get(tabId);
+        const tabRecord = tabs.value.find((t) => t.id === tabId);
+        const domVideo = items.value.find(
+          (i) => i.type === 'video' && i.sourceTabIds.includes(tabId) && (i.previewUrl || i.width)
+        );
+
+        for (const stream of capturedList) {
+          if (!stream?.url || existingUrls.has(stream.url)) continue;
+          existingUrls.add(stream.url);
+          const { filename, ext } = extractFilenameAndExt(stream.url, stream.mimeType);
+          newItems.push({
+            id: hashString(stream.url),
+            url: stream.url,
+            type: 'video',
+            ext: ext || 'm3u8',
+            mimeType: stream.mimeType || 'application/vnd.apple.mpegurl',
+            originalFilename: filename,
+            width: domVideo?.width,
+            height: domVideo?.height,
+            sourceTabIds: [tabId],
+            primaryTabTitle: tabMeta?.title || tabRecord?.title || `Tab ${tabId}`,
+            primaryTabUrl: tabRecord?.url || stream.initiator || '',
+            domain: extractDomain(stream.url),
+            previewUrl: domVideo?.previewUrl,
+            sourceTag: 'webrequest-hls',
+            streamType: 'hls',
+            hlsReferer: tabRecord?.url || stream.initiator,
+            restricted: false,
+          });
+        }
+      }
+
+      if (newItems.length > 0) {
+        items.value = [...newItems, ...items.value];
+        showToast('ok', `偵測到 ${newItems.length} 個新的 HLS 串流（可直接合併下載為 MP4）`);
+      }
+    };
+    chrome.storage.onChanged.addListener(hlsStorageListener);
+  }
+
+  function unbindLiveHlsWatcher(): void {
+    if (hlsStorageListener && chrome.storage?.onChanged) {
+      chrome.storage.onChanged.removeListener(hlsStorageListener);
+      hlsStorageListener = null;
+    }
+  }
+
   async function downloadSingleItem(item: MediaItem, saveAs = false): Promise<void> {
     if (item.restricted) {
       showToast('error', item.restrictionReason || '此媒體暫不支援直接下載');
       return;
     }
+
+    const singlePlan = buildBatchRenamePlan(
+      [item],
+      renameConfig.value,
+      locationConfig.value,
+      manualOverrides.value
+    );
+    const targetPath = singlePlan.entries[0]?.targetRelativePath || `${item.originalFilename}.mp4`;
+
+    // Frontend HLS download + MP4 remux path
+    if (isHlsMediaItem(item)) {
+      const downloadStore = useDownloadStore();
+      downloadStore.enqueueHlsDownload({
+        mediaId: item.id,
+        url: item.url,
+        targetRelativePath: targetPath,
+        conflictAction: locationConfig.value.conflictAction,
+        sourceTabId: item.sourceTabIds[0],
+        hlsReferer: item.hlsReferer || item.primaryTabUrl,
+        variantUri: selectedHlsVariant.value[item.id],
+        saveAs,
+        localDirHandle: downloadMode.value === 'local_fs' ? localDirHandle.value : null,
+      });
+      if (locationConfig.value.subdir.trim()) {
+        recentSubdirs.value = await recordRecentSubdir(locationConfig.value.subdir);
+      }
+      showToast('ok', `已排入 HLS 合併下載：${singlePlan.entries[0]?.targetFilename || targetPath}（可在「進度」檢視）`);
+      return;
+    }
+
     const next = new Set(downloadingIds.value);
     next.add(item.id);
     downloadingIds.value = next;
 
     try {
-      const singlePlan = buildBatchRenamePlan(
-        [item],
-        renameConfig.value,
-        locationConfig.value,
-        manualOverrides.value
-      );
-      const targetPath = singlePlan.entries[0]?.targetRelativePath;
-
       await sendRuntimeMessage<{ downloadId: number }>({
         type: 'DOWNLOAD_SINGLE',
         payload: {
@@ -727,16 +893,28 @@ export const useMediaStore = defineStore('media', () => {
       manualOverrides.value
     );
 
-    const payloadItems: BatchDownloadItemInput[] = targets.map((item, idx) => ({
-      mediaId: item.id,
-      url: item.url,
-      sourceTabId: item.sourceTabIds[0],
-      targetRelativePath: plan.entries[idx].targetRelativePath,
-      conflictAction: locationConfig.value.conflictAction,
-    }));
+    const regularItems: BatchDownloadItemInput[] = [];
+    const hlsTargets: Array<{ item: MediaItem; targetRelativePath: string }> = [];
+
+    targets.forEach((item, idx) => {
+      const targetRelativePath = plan.entries[idx].targetRelativePath;
+      if (isHlsMediaItem(item)) {
+        hlsTargets.push({ item, targetRelativePath });
+      } else {
+        regularItems.push({
+          mediaId: item.id,
+          url: item.url,
+          sourceTabId: item.sourceTabIds[0],
+          targetRelativePath,
+          conflictAction: locationConfig.value.conflictAction,
+        });
+      }
+    });
 
     isStartingBatch.value = true;
     try {
+      const downloadStore = useDownloadStore();
+
       if (downloadMode.value === 'local_fs') {
         let dirHandle = localDirHandle.value;
         if (!dirHandle) {
@@ -749,54 +927,98 @@ export const useMediaStore = defineStore('media', () => {
           return false;
         }
 
-        const settings = await getUserSettings();
-        const limit = Math.max(1, Math.min(10, settings.concurrency || 3));
-        localFsProgress.value = {
-          active: true,
-          completed: 0,
-          failed: 0,
-          total: payloadItems.length,
-          currentFile: '',
-        };
+        if (hlsTargets.length > 0) {
+          downloadStore.enqueueHlsBatch(
+            hlsTargets.map(({ item, targetRelativePath }) => ({
+              mediaId: item.id,
+              url: item.url,
+              targetRelativePath,
+              conflictAction: locationConfig.value.conflictAction,
+              sourceTabId: item.sourceTabIds[0],
+              hlsReferer: item.hlsReferer || item.primaryTabUrl,
+              variantUri: selectedHlsVariant.value[item.id],
+              localDirHandle: dirHandle,
+            }))
+          );
+        }
 
-        let cursor = 0;
-        const worker = async (): Promise<void> => {
-          while (cursor < payloadItems.length) {
-            const current = payloadItems[cursor++];
-            localFsProgress.value.currentFile = current.targetRelativePath;
-            try {
-              await streamUrlToLocalDirectory(dirHandle!, current.targetRelativePath, current.url);
-              localFsProgress.value.completed++;
-            } catch (err) {
-              console.error('[local_fs] Download failed:', current.url, err);
-              localFsProgress.value.failed++;
+        if (regularItems.length > 0) {
+          const settings = await getUserSettings();
+          const limit = Math.max(1, Math.min(10, settings.concurrency || 3));
+          localFsProgress.value = {
+            active: true,
+            completed: 0,
+            failed: 0,
+            total: regularItems.length,
+            currentFile: '',
+          };
+
+          let cursor = 0;
+          const worker = async (): Promise<void> => {
+            while (cursor < regularItems.length) {
+              const current = regularItems[cursor++];
+              localFsProgress.value.currentFile = current.targetRelativePath;
+              try {
+                await streamUrlToLocalDirectory(dirHandle!, current.targetRelativePath, current.url);
+                localFsProgress.value.completed++;
+              } catch (err) {
+                console.error('[local_fs] Download failed:', current.url, err);
+                localFsProgress.value.failed++;
+              }
             }
-          }
-        };
+          };
 
-        await Promise.all(Array.from({ length: Math.min(limit, payloadItems.length) }, worker));
-        const { completed, failed } = localFsProgress.value;
-        localFsProgress.value.active = false;
-        showToast(
-          failed > 0 ? 'error' : 'ok',
-          failed > 0
-            ? `本機資料夾寫入完成：成功 ${completed}、失敗 ${failed}`
-            : `已將 ${completed} 個檔案寫入「${dirHandle.name}」`
-        );
-        return false; // Stay on scan panel in local_fs mode (does not use chrome.downloads queue)
+          await Promise.all(Array.from({ length: Math.min(limit, regularItems.length) }, worker));
+          const { completed, failed } = localFsProgress.value;
+          localFsProgress.value.active = false;
+          showToast(
+            failed > 0 ? 'error' : 'ok',
+            failed > 0
+              ? `本機資料夾寫入完成：成功 ${completed}、失敗 ${failed}`
+              : `已將 ${completed} 個檔案寫入「${dirHandle.name}」${hlsTargets.length > 0 ? `，並排入 ${hlsTargets.length} 個 HLS 合併任務` : ''}`
+          );
+        } else if (hlsTargets.length > 0) {
+          showToast('ok', `已排入 ${hlsTargets.length} 個 HLS 合併寫入至「${dirHandle.name}」`);
+        }
+
+        return hlsTargets.length > 0;
       }
 
-      await sendRuntimeMessage({
-        type: 'START_BATCH_DOWNLOAD',
-        payload: {
-          items: payloadItems,
-          subdir: locationConfig.value.subdir,
-        },
-      });
+      if (hlsTargets.length > 0) {
+        downloadStore.enqueueHlsBatch(
+          hlsTargets.map(({ item, targetRelativePath }) => ({
+            mediaId: item.id,
+            url: item.url,
+            targetRelativePath,
+            conflictAction: locationConfig.value.conflictAction,
+            sourceTabId: item.sourceTabIds[0],
+            hlsReferer: item.hlsReferer || item.primaryTabUrl,
+            variantUri: selectedHlsVariant.value[item.id],
+          }))
+        );
+      }
+
+      if (regularItems.length > 0) {
+        await sendRuntimeMessage({
+          type: 'START_BATCH_DOWNLOAD',
+          payload: {
+            items: regularItems,
+            subdir: locationConfig.value.subdir,
+          },
+        });
+      }
+
       if (locationConfig.value.subdir.trim()) {
         recentSubdirs.value = await recordRecentSubdir(locationConfig.value.subdir);
       }
-      showToast('ok', `已排入 ${payloadItems.length} 個下載項目`);
+      showToast(
+        'ok',
+        hlsTargets.length > 0 && regularItems.length > 0
+          ? `已排入 ${regularItems.length} 個檔案與 ${hlsTargets.length} 個 HLS 合併任務`
+          : hlsTargets.length > 0
+            ? `已排入 ${hlsTargets.length} 個 HLS → MP4 合併下載任務`
+            : `已排入 ${regularItems.length} 個下載項目`
+      );
       return true;
     } catch (err) {
       localFsProgress.value.active = false;
@@ -839,6 +1061,8 @@ export const useMediaStore = defineStore('media', () => {
     isStartingBatch,
     downloadingIds,
     statusToast,
+    hlsProbeMap,
+    selectedHlsVariant,
     filteredItems,
     filterErrors,
     extensionCounts,
@@ -881,6 +1105,10 @@ export const useMediaStore = defineStore('media', () => {
     selectAllFiltered,
     clearSelection,
     invertFilteredSelection,
+    inspectHlsVariants,
+    setSelectedHlsVariant,
+    bindLiveHlsWatcher,
+    unbindLiveHlsWatcher,
     downloadSingleItem,
     startBatchDownload,
   };

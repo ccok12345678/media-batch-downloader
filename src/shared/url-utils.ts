@@ -29,7 +29,9 @@ export const VIDEO_EXTENSIONS = new Set([
   'wmv',
 ]);
 
+export const HLS_EXTENSIONS = new Set(['m3u8']);
 export const STREAM_EXTENSIONS = new Set(['m3u8', 'mpd']);
+export const RESTRICTED_STREAM_EXTENSIONS = new Set(['mpd']);
 
 const MIME_TO_EXT: Record<string, string> = {
   'image/jpeg': 'jpg',
@@ -50,6 +52,11 @@ const MIME_TO_EXT: Record<string, string> = {
   'video/ogg': 'ogv',
   'video/x-msvideo': 'avi',
   'video/x-matroska': 'mkv',
+  'application/vnd.apple.mpegurl': 'm3u8',
+  'application/x-mpegurl': 'm3u8',
+  'audio/mpegurl': 'm3u8',
+  'audio/x-mpegurl': 'm3u8',
+  'application/mpegurl': 'm3u8',
 };
 
 const UNSCANNABLE_PREFIXES = [
@@ -227,6 +234,15 @@ export function extractFilenameAndExt(
   };
 }
 
+export function isHlsUrl(url: string, mimeType?: string): boolean {
+  if (!url) return false;
+  if (mimeType && /(mpegurl)/i.test(mimeType)) return true;
+  if (url.startsWith('blob:') || url.startsWith('data:')) return false;
+  const { ext } = extractFilenameAndExt(url, mimeType);
+  if (HLS_EXTENSIONS.has(ext.toLowerCase())) return true;
+  return /\.m3u8(?:[?#]|$)/i.test(url);
+}
+
 export function detectMediaRestriction(url: string, ext?: string): {
   restricted: boolean;
   reason?: string;
@@ -234,11 +250,11 @@ export function detectMediaRestriction(url: string, ext?: string): {
   if (url.startsWith('blob:')) {
     return {
       restricted: true,
-      reason: '串流／Blob 媒體，暫不支援直接下載',
+      reason: 'Blob 媒體，無法直接下載（若為 HLS 串流請播放影片以偵測 .m3u8）',
     };
   }
   const normalizedExt = (ext || extractFilenameAndExt(url).ext).toLowerCase();
-  if (STREAM_EXTENSIONS.has(normalizedExt)) {
+  if (RESTRICTED_STREAM_EXTENSIONS.has(normalizedExt)) {
     return {
       restricted: true,
       reason: `串流清單 (.${normalizedExt})，暫不支援直接下載`,
@@ -250,7 +266,7 @@ export function detectMediaRestriction(url: string, ext?: string): {
 export function inferMediaTypeFromExt(ext: string): MediaType | null {
   const lower = ext.toLowerCase();
   if (IMAGE_EXTENSIONS.has(lower)) return 'image';
-  if (VIDEO_EXTENSIONS.has(lower)) return 'video';
+  if (VIDEO_EXTENSIONS.has(lower) || HLS_EXTENSIONS.has(lower)) return 'video';
   return null;
 }
 

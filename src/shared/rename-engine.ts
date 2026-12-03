@@ -118,6 +118,13 @@ interface TokenContext {
   timeStr: string;
 }
 
+function resolveEffectiveOutputExt(item: MediaItem): string {
+  if (item.streamType === 'hls' || item.ext.toLowerCase() === 'm3u8') {
+    return 'mp4';
+  }
+  return item.ext;
+}
+
 function expandTokens(template: string, ctx: TokenContext): string {
   const { item, seqNumber, defaultPadLength, dateStr, timeStr } = ctx;
 
@@ -126,7 +133,7 @@ function expandTokens(template: string, ctx: TokenContext): string {
       case 'name':
         return item.originalFilename || 'media';
       case 'ext':
-        return item.ext || '';
+        return resolveEffectiveOutputExt(item) || '';
       case 'index': {
         const pad = padSpec ? Math.max(1, Math.min(10, parseInt(padSpec, 10))) : defaultPadLength;
         return String(seqNumber).padStart(pad, '0');
@@ -235,7 +242,7 @@ export function buildBatchRenamePlan(
 
     const manualRaw = overrides[item.id]?.trim();
     let baseStem = item.originalFilename || 'media';
-    let ext = item.ext;
+    let ext = resolveEffectiveOutputExt(item);
     let isManualOverride = false;
 
     if (manualRaw) {

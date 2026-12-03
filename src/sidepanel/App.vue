@@ -18,6 +18,7 @@ function openOptions(): void {
 
 onMounted(async () => {
   await Promise.all([mediaStore.initPreferences(), downloadStore.init()]);
+  mediaStore.bindLiveHlsWatcher();
   await mediaStore.loadCachedScan();
   await mediaStore.refreshTabs(false);
   if (mediaStore.items.length === 0) {
@@ -26,6 +27,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  mediaStore.unbindLiveHlsWatcher();
   downloadStore.dispose();
 });
 </script>

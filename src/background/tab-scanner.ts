@@ -10,10 +10,12 @@ import {
   extractDomain,
   extractFilenameAndExt,
   hashString,
+  isHlsUrl,
   normalizeUrl,
 } from '../shared/url-utils';
 import { getUserSettings, saveLastScanResult, STORAGE_KEYS } from '../shared/storage';
 import { EXTRACTOR_VERSION } from '../content/media-extractor';
+import { getCapturedHlsStreamsForTab } from './hls-sniffer';
 
 export const DEFAULT_SCAN_CONCURRENCY = 6;
 export const DEFAULT_PER_DOMAIN_CONCURRENCY = 3;
@@ -251,6 +253,8 @@ export function mergeTabItemsIntoMap(
       if ((raw.height ?? 0) > (existing.height ?? 0)) existing.height = raw.height;
       if (!existing.previewUrl && raw.previewUrl) existing.previewUrl = raw.previewUrl;
       if (!existing.mimeType && raw.mimeType) existing.mimeType = raw.mimeType;
+      if (raw.streamType === 'hls') existing.streamType = 'hls';
+      if (!existing.hlsReferer && raw.hlsReferer) existing.hlsReferer = raw.hlsReferer;
 
       if (!tabEntry) {
         tabEntry = { ...existing, sourceTabIds: [...existing.sourceTabIds] };
@@ -260,13 +264,15 @@ export function mergeTabItemsIntoMap(
       continue;
     }
 
-    const { filename, ext } = extractFilenameAndExt(normalized, raw.mimeType);
+    const { filename, ext: rawExt } = extractFilenameAndExt(normalized, raw.mimeType);
+    const isHls = raw.streamType === 'hls' || isHlsUrl(normalized, raw.mimeType);
+    const ext = rawExt || (isHls ? 'm3u8' : '');
     const item: MediaItem = {
       id: hashString(normalized),
       url: normalized,
-      type: raw.type,
+      type: isHls ? 'video' : raw.type,
       ext,
-      mimeType: raw.mimeType,
+      mimeType: raw.mimeType ?? (isHls ? 'application/vnd.apple.mpegurl' : undefined),
       originalFilename: filename,
       width: raw.width,
       height: raw.height,
@@ -276,8 +282,10 @@ export function mergeTabItemsIntoMap(
       domain: extractDomain(normalized),
       previewUrl: raw.previewUrl ?? (raw.type === 'image' ? normalized : undefined),
       sourceTag: raw.sourceTag,
-      restricted: raw.restricted,
-      restrictionReason: raw.restrictionReason,
+      streamType: isHls ? 'hls' : undefined,
+      hlsReferer: isHls ? raw.hlsReferer || tabUrl : undefined,
+      restricted: isHls ? false : raw.restricted,
+      restrictionReason: isHls ? undefined : raw.restrictionReason,
     };
     merged.set(normalized, item);
     seenInTab.set(normalized, item);
@@ -546,6 +554,33 @@ export async function scanTabs(options: ScanTabsOptions = {}): Promise<ScanTabsD
   let completedTabs = 0;
   let cachedHits = 0;
 
+  const appendCapturedHlsForTab = async (
+    tabId: number,
+    tabUrl: string,
+    baseItems: ExtractedRawMedia[]
+  ): Promise<ExtractedRawMedia[]> => {
+    const captured = await getCapturedHlsStreamsForTab(tabId);
+    if (captured.length === 0) return baseItems;
+
+    // Borrow poster & dimensions from any DOM <video> on this tab (common for blob: MSE players)
+    const domVideo = baseItems.find((i) => i.type === 'video' && (i.previewUrl || i.width || i.height));
+    const hlsRawItems: ExtractedRawMedia[] = captured.map((stream) => ({
+      url: stream.url,
+      type: 'video',
+      mimeType: stream.mimeType || 'application/vnd.apple.mpegurl',
+      width: domVideo?.width,
+      height: domVideo?.height,
+      previewUrl: domVideo?.previewUrl,
+      sourceTag: 'webrequest-hls',
+      streamType: 'hls',
+      hlsReferer: tabUrl || stream.initiator,
+      restricted: false,
+      normalized: true,
+    }));
+
+    return [...baseItems, ...hlsRawItems];
+  };
+
   const processTab = async (tab: chrome.tabs.Tab): Promise<void> => {
     if (options.signal?.aborted) return;
     const tabId = tab.id as number;
@@ -564,7 +599,8 @@ export async function scanTabs(options: ScanTabsOptions = {}): Promise<ScanTabsD
       completedTabs++;
       cachedHits++;
       scannedTabIds.push(tabId);
-      const tabItems = mergeTabItemsIntoMap(mergedMap, tab, cached.rawItems);
+      const combined = await appendCapturedHlsForTab(tabId, tabUrl, cached.rawItems);
+      const tabItems = mergeTabItemsIntoMap(mergedMap, tab, combined);
       options.onTabResult?.({
         completedTabs,
         totalTabs,
@@ -602,9 +638,10 @@ export async function scanTabs(options: ScanTabsOptions = {}): Promise<ScanTabsD
         cacheDirty = true;
       }
 
+      const combined = await appendCapturedHlsForTab(tabId, tabUrl, rawItems);
       completedTabs++;
       scannedTabIds.push(tabId);
-      const tabItems = mergeTabItemsIntoMap(mergedMap, tab, rawItems);
+      const tabItems = mergeTabItemsIntoMap(mergedMap, tab, combined);
       options.onTabResult?.({
         completedTabs,
         totalTabs,

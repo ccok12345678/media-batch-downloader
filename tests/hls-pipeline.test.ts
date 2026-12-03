@@ -1,0 +1,556 @@
+import { describe, expect, it } from 'vitest';
+import { parseM3u8 } from '@/shared/hls/m3u8-parser';
+import { buildAes128Iv, decryptAes128Cbc } from '@/shared/hls/hls-crypto';
+import { parseH264SpsDimensions, TsDemuxer } from '@/shared/hls/ts-demuxer';
+import { Fmp4Demuxer } from '@/shared/hls/fmp4-demuxer';
+import { muxToMp4 } from '@/shared/hls/mp4-muxer';
+import { downloadAndMuxHls } from '@/shared/hls/hls-downloader';
+import { isHlsNetworkRequest } from '@/background/hls-sniffer';
+import { buildBatchRenamePlan } from '@/shared/rename-engine';
+import { DEFAULT_USER_SETTINGS } from '@/shared/storage';
+import type { MediaItem } from '@/shared/types';
+
+// --- Synthetic MPEG-TS / ADTS / H.264 / fMP4 Test Fixture Builders ---
+
+function encodePesTimestamp(prefixBits: number, ts90k: number): Uint8Array {
+  const b = new Uint8Array(5);
+  const v = BigInt(ts90k);
+  b[0] = ((prefixBits & 0x0f) << 4) | (Number((v >> 30n) & 0x07n) << 1) | 0x01;
+  b[1] = Number((v >> 22n) & 0xffn);
+  b[2] = (Number((v >> 15n) & 0x7fn) << 1) | 0x01;
+  b[3] = Number((v >> 7n) & 0xffn);
+  b[4] = (Number(v & 0x7fn) << 1) | 0x01;
+  return b;
+}
+
+function makeTsPacket(pid: number, pusi: boolean, payload: Uint8Array, cc = 0): Uint8Array {
+  const pkt = new Uint8Array(188);
+  pkt.fill(0xff);
+  pkt[0] = 0x47;
+  pkt[1] = (pusi ? 0x40 : 0x00) | ((pid >> 8) & 0x1f);
+  pkt[2] = pid & 0xff;
+
+  const maxPayload = 184;
+  if (payload.byteLength >= maxPayload) {
+    pkt[3] = 0x10 | (cc & 0x0f);
+    pkt.set(payload.subarray(0, maxPayload), 4);
+  } else {
+    // Use adaptation field stuffing so PES payload doesn't get trailing 0xff garbage
+    const stuffBytes = maxPayload - payload.byteLength;
+    pkt[3] = 0x30 | (cc & 0x0f);
+    pkt[4] = stuffBytes - 1;
+    if (stuffBytes >= 2) {
+      pkt[5] = 0x00; // adaptation flags
+    }
+    pkt.set(payload, 4 + stuffBytes);
+  }
+  return pkt;
+}
+
+function makePatPacket(pmtPid: number): Uint8Array {
+  // pointer_field(0) + PAT section (table_id=0, len=13, tsId=1, ver=0, sec=0, last=0, prog=1 -> pmtPid, crc=0)
+  const payload = new Uint8Array([
+    0x00, // pointer_field
+    0x00, // table_id
+    0xb0,
+    0x0d, // section_length = 13
+    0x00,
+    0x01, // transport_stream_id
+    0xc1, // version + current_next
+    0x00,
+    0x00, // section / last_section
+    0x00,
+    0x01, // program_number = 1
+    0xe0 | ((pmtPid >> 8) & 0x1f),
+    pmtPid & 0xff,
+    0x00,
+    0x00,
+    0x00,
+    0x00, // CRC32 placeholder
+  ]);
+  return makeTsPacket(0x0000, true, payload, 0);
+}
+
+function makePmtPacket(pmtPid: number, videoPid: number, audioPid?: number): Uint8Array {
+  const entries: number[] = [
+    0x1b, // H.264
+    0xe0 | ((videoPid >> 8) & 0x1f),
+    videoPid & 0xff,
+    0xf0,
+    0x00,
+  ];
+  if (typeof audioPid === 'number') {
+    entries.push(
+      0x0f, // AAC ADTS
+      0xe0 | ((audioPid >> 8) & 0x1f),
+      audioPid & 0xff,
+      0xf0,
+      0x00
+    );
+  }
+  const sectionLen = 9 + entries.length + 4;
+  const payload = new Uint8Array([
+    0x00, // pointer_field
+    0x02, // table_id = PMT
+    0xb0 | ((sectionLen >> 8) & 0x0f),
+    sectionLen & 0xff,
+    0x00,
+    0x01, // program_number
+    0xc1,
+    0x00,
+    0x00,
+    0xe0 | ((videoPid >> 8) & 0x1f),
+    videoPid & 0xff, // PCR PID
+    0xf0,
+    0x00, // program_info_length = 0
+    ...entries,
+    0x00,
+    0x00,
+    0x00,
+    0x00, // CRC32
+  ]);
+  return makeTsPacket(pmtPid, true, payload, 0);
+}
+
+function makePesPacket(
+  streamId: number,
+  pts90k: number,
+  dts90k: number | null,
+  esData: Uint8Array
+): Uint8Array {
+  const hasDts = dts90k !== null && dts90k !== pts90k;
+  const headerDataLen = hasDts ? 10 : 5;
+  const header = new Uint8Array(9 + headerDataLen);
+  header[0] = 0x00;
+  header[1] = 0x00;
+  header[2] = 0x01;
+  header[3] = streamId;
+  header[4] = 0x00;
+  header[5] = 0x00; // unbounded video PES
+  header[6] = 0x80;
+  header[7] = hasDts ? 0xc0 : 0x80;
+  header[8] = headerDataLen;
+  header.set(encodePesTimestamp(hasDts ? 0x03 : 0x02, pts90k), 9);
+  if (hasDts) {
+    header.set(encodePesTimestamp(0x01, dts90k!), 14);
+  }
+  const out = new Uint8Array(header.byteLength + esData.byteLength);
+  out.set(header, 0);
+  out.set(esData, header.byteLength);
+  return out;
+}
+
+function makeAdtsFrame(rawPayload: Uint8Array, sampleRateIdx = 3 /* 48kHz */, channels = 2): Uint8Array {
+  const frameLen = 7 + rawPayload.byteLength;
+  const out = new Uint8Array(frameLen);
+  const profileMinus1 = 1; // AAC-LC (profile=2 -> 1 in ADTS)
+  out[0] = 0xff;
+  out[1] = 0xf1; // MPEG-4, Layer 0, no CRC
+  out[2] = ((profileMinus1 & 0x03) << 6) | ((sampleRateIdx & 0x0f) << 2) | ((channels & 0x04) >> 2);
+  out[3] = ((channels & 0x03) << 6) | ((frameLen >> 11) & 0x03);
+  out[4] = (frameLen >> 3) & 0xff;
+  out[5] = ((frameLen & 0x07) << 5) | 0x1f;
+  out[6] = 0xfc;
+  out.set(rawPayload, 7);
+  return out;
+}
+
+// Valid minimal H.264 Baseline SPS for 320x240
+const SAMPLE_H264_SPS = new Uint8Array([
+  0x67, 0x42, 0xc0, 0x1e, 0xd9, 0x01, 0x41, 0xfb, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10,
+]);
+const SAMPLE_H264_PPS = new Uint8Array([0x68, 0xce, 0x3c, 0x80]);
+
+function buildSyntheticTsSegment(startPts: number, includeAudio = true): Uint8Array {
+  const pmtPid = 0x100;
+  const videoPid = 0x101;
+  const audioPid = 0x102;
+
+  const packets: Uint8Array[] = [
+    makePatPacket(pmtPid),
+    makePmtPacket(pmtPid, videoPid, includeAudio ? audioPid : undefined),
+  ];
+
+  // Keyframe access unit: SPS + PPS + IDR slice
+  const idrEs = new Uint8Array([
+    0x00, 0x00, 0x00, 0x01, ...SAMPLE_H264_SPS,
+    0x00, 0x00, 0x00, 0x01, ...SAMPLE_H264_PPS,
+    0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xa0,
+  ]);
+  packets.push(makeTsPacket(videoPid, true, makePesPacket(0xe0, startPts + 3000, startPts, idrEs), 0));
+
+  // Non-keyframe P-slice
+  const pSliceEs = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x22, 0x11, 0x05]);
+  packets.push(
+    makeTsPacket(videoPid, true, makePesPacket(0xe0, startPts + 6000, startPts + 3000, pSliceEs), 1)
+  );
+
+  if (includeAudio) {
+    const adts1 = makeAdtsFrame(new Uint8Array([0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c]));
+    const adts2 = makeAdtsFrame(new Uint8Array([0x21, 0x10, 0x05, 0x61, 0x8c, 0x1d]));
+    const audioEs = new Uint8Array(adts1.byteLength + adts2.byteLength);
+    audioEs.set(adts1, 0);
+    audioEs.set(adts2, adts1.byteLength);
+    packets.push(makeTsPacket(audioPid, true, makePesPacket(0xc0, startPts, null, audioEs), 0));
+  }
+
+  const total = packets.reduce((sum, p) => sum + p.byteLength, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of packets) {
+    out.set(p, off);
+    off += p.byteLength;
+  }
+  return out;
+}
+
+function readTopLevelBoxTypes(mp4Bytes: Uint8Array): string[] {
+  const types: string[] = [];
+  const view = new DataView(mp4Bytes.buffer, mp4Bytes.byteOffset, mp4Bytes.byteLength);
+  let pos = 0;
+  while (pos + 8 <= mp4Bytes.byteLength) {
+    const size = view.getUint32(pos, false);
+    const type = String.fromCharCode(
+      mp4Bytes[pos + 4],
+      mp4Bytes[pos + 5],
+      mp4Bytes[pos + 6],
+      mp4Bytes[pos + 7]
+    );
+    if (size < 8 || pos + size > mp4Bytes.byteLength) break;
+    types.push(type);
+    pos += size;
+  }
+  return types;
+}
+
+function asciiContains(bytes: Uint8Array, needle: string): boolean {
+  const str = new TextDecoder('latin1').decode(bytes);
+  return str.includes(needle);
+}
+
+describe('HLS pipeline', () => {
+  it('parses Master M3U8 playlists, sorts variants by resolution/bandwidth, and resolves separate audio renditions', () => {
+    const master = `
+#EXTM3U
+#EXT-X-VERSION:4
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="English",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,URI="audio/en.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=854x480,CODECS="avc1.4d401f,mp4a.40.2",AUDIO="aac"
+480p/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=5200000,RESOLUTION=1920x1080,FRAME-RATE=60.000,CODECS="avc1.64002a,mp4a.40.2",AUDIO="aac"
+1080p/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720,CODECS="avc1.64001f,mp4a.40.2",AUDIO="aac"
+720p/index.m3u8
+    `.trim();
+
+    const parsed = parseM3u8(master, 'https://cdn.example.com/hls/master.m3u8');
+    expect(parsed.kind).toBe('master');
+    if (parsed.kind !== 'master') return;
+
+    expect(parsed.hasDrm).toBe(false);
+    expect(parsed.variants).toHaveLength(3);
+    expect(parsed.variants[0].height).toBe(1080);
+    expect(parsed.variants[0].uri).toBe('https://cdn.example.com/hls/1080p/index.m3u8');
+    expect(parsed.variants[0].audioUri).toBe('https://cdn.example.com/hls/audio/en.m3u8');
+    expect(parsed.variants[1].height).toBe(720);
+    expect(parsed.variants[2].height).toBe(480);
+  });
+
+  it('parses Media M3U8 playlists with AES-128 keys, byte ranges, map init segments, discontinuities, and DRM detection', () => {
+    const media = `
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:6
+#EXT-X-MEDIA-SEQUENCE:10
+#EXT-X-MAP:URI="init.mp4"
+#EXT-X-KEY:METHOD=AES-128,URI="/keys/enc.key",IV=0x0000000000000000000000000000000a
+#EXTINF:6.0,
+#EXT-X-BYTERANGE:1000@0
+seg.m4s
+#EXT-X-DISCONTINUITY
+#EXTINF:5.5,
+#EXT-X-BYTERANGE:1200
+seg.m4s
+#EXT-X-ENDLIST
+    `.trim();
+
+    const parsed = parseM3u8(media, 'https://cdn.example.com/vod/list.m3u8');
+    expect(parsed.kind).toBe('media');
+    if (parsed.kind !== 'media') return;
+
+    expect(parsed.isLive).toBe(false);
+    expect(parsed.hasDrm).toBe(false);
+    expect(parsed.isEncrypted).toBe(true);
+    expect(parsed.segments).toHaveLength(2);
+    expect(parsed.segments[0].mediaSequence).toBe(10);
+    expect(parsed.segments[0].map?.uri).toBe('https://cdn.example.com/vod/init.mp4');
+    expect(parsed.segments[0].byteRange).toEqual({ length: 1000, offset: 0 });
+    expect(parsed.segments[1].byteRange).toEqual({ length: 1200, offset: 1000 });
+    expect(parsed.segments[1].discontinuity).toBe(true);
+    expect(parsed.totalDuration).toBeCloseTo(11.5, 2);
+
+    const drmPlaylist = `
+#EXTM3U
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://fairplay",KEYFORMAT="com.apple.streamingkeydelivery"
+#EXTINF:4.0,
+seg0.ts
+#EXT-X-ENDLIST
+    `.trim();
+    const drmParsed = parseM3u8(drmPlaylist, 'https://drm.example.com/list.m3u8');
+    expect(drmParsed.kind).toBe('media');
+    if (drmParsed.kind === 'media') {
+      expect(drmParsed.hasDrm).toBe(true);
+    }
+  });
+
+  it('encrypts and decrypts AES-128-CBC segments accurately using Web Crypto', async () => {
+    const keyBytes = new Uint8Array(16);
+    for (let i = 0; i < 16; i++) keyBytes[i] = i + 1;
+
+    const seqIv = buildAes128Iv(42);
+    expect(seqIv[15]).toBe(42);
+    expect(seqIv[0]).toBe(0);
+
+    const explicitIv = buildAes128Iv(0, '0x0102030405060708090a0b0c0d0e0f10');
+    expect(explicitIv[0]).toBe(1);
+    expect(explicitIv[15]).toBe(16);
+
+    const plaintext = new TextEncoder().encode('Hello HLS AES-128 encrypted segment payload!');
+    const cryptoKey = await crypto.subtle.importKey('raw', keyBytes, { name: 'AES-CBC' }, false, [
+      'encrypt',
+    ]);
+    const encrypted = new Uint8Array(
+      await crypto.subtle.encrypt({ name: 'AES-CBC', iv: seqIv }, cryptoKey, plaintext)
+    );
+
+    const decrypted = await decryptAes128Cbc(encrypted, keyBytes, seqIv);
+    expect(new TextDecoder().decode(decrypted)).toBe(
+      'Hello HLS AES-128 encrypted segment payload!'
+    );
+  });
+
+  it('demuxes synthetic MPEG-TS (H.264 + AAC ADTS) and muxes a valid fast-start progressive MP4', async () => {
+    const dims = parseH264SpsDimensions(SAMPLE_H264_SPS);
+    expect(dims).toEqual({ width: 320, height: 240 });
+
+    const demuxer = new TsDemuxer();
+    demuxer.appendSegment(buildSyntheticTsSegment(90_000, true));
+    demuxer.appendSegment(buildSyntheticTsSegment(96_000, true));
+    const demuxed = demuxer.finish();
+
+    expect(demuxed.video).toBeDefined();
+    expect(demuxed.video?.samples).toHaveLength(4);
+    expect(demuxed.video?.samples[0].isKeyframe).toBe(true);
+    expect(demuxed.video?.samples[1].isKeyframe).toBe(false);
+    expect(demuxed.video?.width).toBe(320);
+    expect(demuxed.video?.height).toBe(240);
+
+    expect(demuxed.audio).toBeDefined();
+    expect(demuxed.audio?.samples).toHaveLength(4);
+    expect(demuxed.audio?.sampleRate).toBe(48000);
+    expect(demuxed.audio?.channelCount).toBe(2);
+
+    const mp4 = muxToMp4(demuxed);
+    const blob = mp4.toBlob();
+    expect(blob.type).toBe('video/mp4');
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    expect(bytes.byteLength).toBe(mp4.totalBytes);
+
+    // Fast-start progressive MP4 top-level layout: ftyp -> moov -> mdat
+    expect(readTopLevelBoxTypes(bytes)).toEqual(['ftyp', 'moov', 'mdat']);
+    expect(asciiContains(bytes, 'avc1')).toBe(true);
+    expect(asciiContains(bytes, 'avcC')).toBe(true);
+    expect(asciiContains(bytes, 'mp4a')).toBe(true);
+    expect(asciiContains(bytes, 'esds')).toBe(true);
+    expect(asciiContains(bytes, 'ctts')).toBe(true);
+    expect(asciiContains(bytes, 'stss')).toBe(true);
+  });
+
+  it('demuxes fMP4 init + moof/mdat media segments and remuxes to progressive MP4', async () => {
+    // Build a valid minimal fMP4 init segment + moof/mdat segment
+    const box = (type: string, ...parts: Uint8Array[]): Uint8Array => {
+      const len = 8 + parts.reduce((s, p) => s + p.byteLength, 0);
+      const out = new Uint8Array(len);
+      new DataView(out.buffer).setUint32(0, len, false);
+      out.set(new TextEncoder().encode(type), 4);
+      let o = 8;
+      for (const p of parts) {
+        out.set(p, o);
+        o += p.byteLength;
+      }
+      return out;
+    };
+    const u32 = (v: number) => {
+      const b = new Uint8Array(4);
+      new DataView(b.buffer).setUint32(0, v >>> 0, false);
+      return b;
+    };
+
+    const tkhdBody = new Uint8Array(84);
+    new DataView(tkhdBody.buffer).setUint32(12, 1, false); // trackId = 1
+    new DataView(tkhdBody.buffer).setUint32(76, 640 << 16, false);
+    new DataView(tkhdBody.buffer).setUint32(80, 360 << 16, false);
+
+    const mdhdBody = new Uint8Array(24);
+    new DataView(mdhdBody.buffer).setUint32(12, 90000, false); // timescale
+
+    const hdlrBody = new Uint8Array(24);
+    hdlrBody.set(new TextEncoder().encode('vide'), 8);
+
+    const rawAvc1 = box('avc1', new Uint8Array(78));
+    const stsd = box('stsd', new Uint8Array(4), u32(1), rawAvc1);
+    const stbl = box('stbl', stsd);
+    const minf = box('minf', stbl);
+    const mdia = box('mdia', box('mdhd', mdhdBody), box('hdlr', hdlrBody), minf);
+    const trak = box('trak', box('tkhd', tkhdBody), mdia);
+    const trex = box('trex', new Uint8Array(4), u32(1), u32(1), u32(3000), u32(0), u32(0));
+    const initSeg = box('moov', trak, box('mvex', trex));
+
+    const samplePayload = new Uint8Array([0x00, 0x00, 0x00, 0x05, 0x65, 0xaa, 0xbb, 0xcc, 0xdd]);
+    // Build moof with tfhd + tfdt + trun (data_offset + sample_size)
+    const tfhd = box('tfhd', new Uint8Array([0, 0x02, 0x00, 0x00]), u32(1)); // default-base-is-moof
+    const tfdt = box('tfdt', new Uint8Array([0, 0, 0, 0]), u32(0));
+    // First compute moof size so trun data_offset points to mdat payload (moof.byteLength + 8)
+    const trunPlaceholder = box(
+      'trun',
+      new Uint8Array([0, 0x00, 0x02, 0x01]), // data_offset_present | sample_size_present
+      u32(1),
+      u32(0),
+      u32(samplePayload.byteLength)
+    );
+    const moofSize = box('moof', box('traf', tfhd, tfdt, trunPlaceholder)).byteLength;
+    const trun = box(
+      'trun',
+      new Uint8Array([0, 0x00, 0x02, 0x01]),
+      u32(1),
+      u32(moofSize + 8),
+      u32(samplePayload.byteLength)
+    );
+    const moof = box('moof', box('traf', tfhd, tfdt, trun));
+    const mdat = box('mdat', samplePayload);
+
+    const mediaSeg = new Uint8Array(moof.byteLength + mdat.byteLength);
+    mediaSeg.set(moof, 0);
+    mediaSeg.set(mdat, moof.byteLength);
+
+    const demuxer = new Fmp4Demuxer();
+    demuxer.appendInitSegment(initSeg);
+    demuxer.appendMediaSegment(mediaSeg);
+    const demuxed = demuxer.finish();
+
+    expect(demuxed.video?.samples).toHaveLength(1);
+    expect(demuxed.video?.samples[0].data).toEqual(samplePayload);
+
+    const mp4 = muxToMp4(demuxed);
+    const bytes = new Uint8Array(await mp4.toBlob().arrayBuffer());
+    expect(readTopLevelBoxTypes(bytes)).toEqual(['ftyp', 'moov', 'mdat']);
+  });
+
+  it('runs full end-to-end downloadAndMuxHls with Master Playlist, AES-128 decryption, and separate ADTS audio', async () => {
+    const keyBytes = new Uint8Array(16).fill(0x5a);
+    const seg0Plain = buildSyntheticTsSegment(0, false); // video-only TS
+    const iv0 = buildAes128Iv(0);
+    const cryptoKey = await crypto.subtle.importKey('raw', keyBytes, { name: 'AES-CBC' }, false, [
+      'encrypt',
+    ]);
+    const seg0Encrypted = new Uint8Array(
+      await crypto.subtle.encrypt(
+        { name: 'AES-CBC', iv: iv0 },
+        cryptoKey,
+        seg0Plain as BufferSource
+      )
+    );
+    const audioAdtsSeg = makeAdtsFrame(new Uint8Array([0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c]));
+
+    const masterM3u8 = [
+      '#EXTM3U',
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Main",DEFAULT=YES,URI="audio.m3u8"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,AUDIO="aud"',
+      'video.m3u8',
+    ].join('\n');
+
+    const videoM3u8 = [
+      '#EXTM3U',
+      '#EXT-X-TARGETDURATION:4',
+      '#EXT-X-MEDIA-SEQUENCE:0',
+      '#EXT-X-KEY:METHOD=AES-128,URI="key.bin"',
+      '#EXTINF:4.0,',
+      'seg0.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+
+    const audioM3u8 = [
+      '#EXTM3U',
+      '#EXT-X-TARGETDURATION:4',
+      '#EXTINF:4.0,',
+      'aud0.aac',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+
+    const mockResponses: Record<string, string | Uint8Array> = {
+      'https://stream.test/master.m3u8': masterM3u8,
+      'https://stream.test/video.m3u8': videoM3u8,
+      'https://stream.test/audio.m3u8': audioM3u8,
+      'https://stream.test/key.bin': keyBytes,
+      'https://stream.test/seg0.ts': seg0Encrypted,
+      'https://stream.test/aud0.aac': audioAdtsSeg,
+    };
+
+    const fetcher = async (url: string): Promise<Response> => {
+      const payload = mockResponses[url];
+      if (!payload) return new Response('Not Found', { status: 404 });
+      if (typeof payload === 'string') {
+        return new Response(payload, { status: 200 });
+      }
+      return new Response(payload.buffer as ArrayBuffer, { status: 200 });
+    };
+
+    const phases: string[] = [];
+    const result = await downloadAndMuxHls({
+      playlistUrl: 'https://stream.test/master.m3u8',
+      fetcher,
+      onProgress: (p) => phases.push(p.phase),
+    });
+
+    expect(result.isEncrypted).toBe(true);
+    expect(result.hasSeparateAudio).toBe(true);
+    expect(result.segmentCount).toBe(2);
+    expect(phases).toContain('probing');
+    expect(phases).toContain('downloading');
+    expect(phases).toContain('muxing');
+
+    const mp4Bytes = new Uint8Array(await result.mp4.toBlob().arrayBuffer());
+    expect(readTopLevelBoxTypes(mp4Bytes)).toEqual(['ftyp', 'moov', 'mdat']);
+    expect(asciiContains(mp4Bytes, 'avc1')).toBe(true);
+    expect(asciiContains(mp4Bytes, 'mp4a')).toBe(true);
+  });
+
+  it('detects HLS network requests by URL and Content-Type and maps HLS rename output extension to .mp4', () => {
+    expect(isHlsNetworkRequest('https://cdn.site.com/hls/master.m3u8?exp=123')).toBe(true);
+    expect(
+      isHlsNetworkRequest('https://cdn.site.com/stream/12345', 'application/vnd.apple.mpegurl')
+    ).toBe(true);
+    expect(isHlsNetworkRequest('https://cdn.site.com/video.mp4', 'video/mp4')).toBe(false);
+    expect(isHlsNetworkRequest('blob:https://site.com/uuid')).toBe(false);
+
+    const hlsItem: MediaItem = {
+      id: 'hls_1',
+      url: 'https://cdn.site.com/hls/episode_01.m3u8',
+      type: 'video',
+      ext: 'm3u8',
+      originalFilename: 'episode_01',
+      sourceTabIds: [1],
+      primaryTabTitle: 'Episode 01',
+      primaryTabUrl: 'https://site.com/watch/1',
+      domain: 'cdn.site.com',
+      streamType: 'hls',
+    };
+
+    const plan = buildBatchRenamePlan(
+      [hlsItem],
+      DEFAULT_USER_SETTINGS.defaultRename,
+      DEFAULT_USER_SETTINGS.defaultLocation
+    );
+    expect(plan.entries[0].targetFilename).toBe('episode_01.mp4');
+    expect(plan.entries[0].ext).toBe('mp4');
+  });
+});

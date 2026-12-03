@@ -190,3 +190,49 @@ export async function streamUrlToLocalDirectory(
     bytesWritten,
   };
 }
+
+export async function writeChunksToLocalDirectory(
+  rootHandle: FileSystemDirectoryHandle,
+  relativePath: string,
+  chunks: Uint8Array[],
+  defaultExt = 'mp4'
+): Promise<{ finalPath: string; bytesWritten: number }> {
+  const normalized = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const segments = normalized.split('/').filter(Boolean);
+  const rawFile = segments.pop() || 'media';
+  const safeSubdir = sanitizeRelativeSubdir(segments.join('/'));
+
+  const hasExt = /\.[a-z0-9]{1,8}$/i.test(rawFile);
+  const filename = hasExt ? rawFile : sanitizeFilenameWithExt(rawFile, defaultExt);
+
+  let currentDir = rootHandle;
+  if (safeSubdir) {
+    for (const seg of safeSubdir.split('/')) {
+      currentDir = await currentDir.getDirectoryHandle(seg, { create: true });
+    }
+  }
+
+  const fileHandle = await currentDir.getFileHandle(filename, { create: true });
+  const writable = await fileHandle.createWritable();
+
+  let bytesWritten = 0;
+  try {
+    for (let i = 0; i < chunks.length; i++) {
+      const chunk = chunks[i];
+      if (chunk.byteLength === 0) continue;
+      const copy = new Uint8Array(chunk.byteLength);
+      copy.set(chunk);
+      await writable.write(copy);
+      bytesWritten += chunk.byteLength;
+    }
+    await writable.close();
+  } catch (err) {
+    await writable.abort();
+    throw err;
+  }
+
+  return {
+    finalPath: safeSubdir ? `${safeSubdir}/${filename}` : filename,
+    bytesWritten,
+  };
+}

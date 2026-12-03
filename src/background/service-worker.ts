@@ -18,6 +18,15 @@ import {
   handleDownloadDelta,
   reconcileQueueState,
 } from './download-manager';
+import {
+  clearCapturedHlsStreamsForTab,
+  clearHlsRefererRule,
+  extractContentTypeHeader,
+  getCapturedHlsStreamsForTab,
+  isHlsNetworkRequest,
+  recordCapturedHlsStream,
+  setHlsRefererRule,
+} from './hls-sniffer';
 
 async function configureSidePanelBehavior(): Promise<void> {
   try {
@@ -50,11 +59,52 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === 'loading' || typeof changeInfo.url === 'string') {
     void invalidateTabScanState(tabId);
   }
+  if (typeof changeInfo.url === 'string') {
+    void clearCapturedHlsStreamsForTab(tabId);
+  }
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   void invalidateTabScanState(tabId);
+  void clearCapturedHlsStreamsForTab(tabId);
 });
+
+// Passive HLS (.m3u8) network sniffer (MV3 non-blocking webRequest)
+if (chrome.webRequest?.onBeforeRequest) {
+  chrome.webRequest.onBeforeRequest.addListener(
+    (details) => {
+      if (details.tabId >= 0 && isHlsNetworkRequest(details.url)) {
+        void recordCapturedHlsStream({
+          tabId: details.tabId,
+          url: details.url,
+          initiator: details.initiator,
+        });
+      }
+      return undefined;
+    },
+    { urls: ['<all_urls>'] }
+  );
+}
+
+if (chrome.webRequest?.onHeadersReceived) {
+  chrome.webRequest.onHeadersReceived.addListener(
+    (details) => {
+      if (details.tabId < 0) return undefined;
+      const contentType = extractContentTypeHeader(details.responseHeaders);
+      if (isHlsNetworkRequest(details.url, contentType)) {
+        void recordCapturedHlsStream({
+          tabId: details.tabId,
+          url: details.url,
+          initiator: details.initiator,
+          mimeType: contentType,
+        });
+      }
+      return undefined;
+    },
+    { urls: ['<all_urls>'] },
+    ['responseHeaders']
+  );
+}
 
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== SCAN_PORT_NAME) return;
@@ -237,6 +287,27 @@ async function handleMessage(message: ExtensionMessage): Promise<MessageResponse
     case 'GET_QUEUE_STATE': {
       const state = await reconcileQueueState();
       return { ok: true, data: state };
+    }
+
+    case 'SET_HLS_REFERER_RULE': {
+      await setHlsRefererRule(message.payload);
+      return { ok: true };
+    }
+
+    case 'CLEAR_HLS_REFERER_RULE': {
+      await clearHlsRefererRule(message.payload.ruleId);
+      return { ok: true };
+    }
+
+    case 'GET_CAPTURED_HLS_STREAMS': {
+      const tabId = message.payload?.tabId;
+      if (typeof tabId === 'number') {
+        const streams = await getCapturedHlsStreamsForTab(tabId);
+        return { ok: true, data: streams };
+      }
+      const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+      const streams = typeof active?.id === 'number' ? await getCapturedHlsStreamsForTab(active.id) : [];
+      return { ok: true, data: streams };
     }
 
     default:

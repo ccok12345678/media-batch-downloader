@@ -42,6 +42,7 @@ export const STORAGE_KEYS = {
   ACTIVE_SCAN_OPTIONS: 'activeScanOptions',
   TAB_SCAN_CACHE: 'tabScanCache',
   INJECTED_TABS: 'injectedTabs',
+  HLS_STREAM_CACHE: 'hlsStreamCache',
 } as const;
 
 export async function getUserSettings(): Promise<UserSettings> {

@@ -1,13 +1,28 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch, type ComponentPublicInstance } from 'vue';
 import { useVirtualizer } from '@tanstack/vue-virtual';
 import { useMediaStore } from '../stores/mediaStore';
 import type { MediaItem } from '@/shared/types';
 
 const mediaStore = useMediaStore();
 const scrollContainerRef = ref<HTMLElement | null>(null);
+const qualityDialogRef = ref<HTMLDialogElement | null>(null);
+const qualityDialogItem = ref<MediaItem | null>(null);
+const containerInnerWidth = ref(336);
 
 const GRID_COLUMNS = 2;
+const GRID_GAP_PX = 10; // gap-2.5
+const CONTAINER_HORIZONTAL_PADDING_PX = 24; // px-3 * 2
+const CARD_FOOTER_AND_GAP_PX = 76; // footer + borders + pb-2.5
+
+let resizeObserver: ResizeObserver | null = null;
+
+const estimatedGridRowHeight = computed(() => {
+  const innerWidth = Math.max(200, containerInnerWidth.value);
+  const colWidth = (innerWidth - GRID_GAP_PX * (GRID_COLUMNS - 1)) / GRID_COLUMNS;
+  const thumbHeight = colWidth * 0.75; // aspect-4/3
+  return Math.ceil(thumbHeight + CARD_FOOTER_AND_GAP_PX);
+});
 
 const gridRows = computed<MediaItem[][]>(() => {
   const list = mediaStore.filteredItems;
@@ -26,13 +41,42 @@ const virtualizer = useVirtualizer(
   computed(() => ({
     count: virtualCount.value,
     getScrollElement: () => scrollContainerRef.value,
-    estimateSize: () => (mediaStore.viewMode === 'grid' ? 204 : 64),
+    estimateSize: () => (mediaStore.viewMode === 'grid' ? estimatedGridRowHeight.value : 66),
     overscan: 6,
   }))
 );
 
+function measureRowElement(el: Element | ComponentPublicInstance | null): void {
+  if (el instanceof Element) {
+    virtualizer.value.measureElement(el);
+  }
+}
+
+onMounted(() => {
+  const el = scrollContainerRef.value;
+  if (!el) return;
+  if (el.clientWidth > 0) {
+    containerInnerWidth.value = Math.max(200, el.clientWidth - CONTAINER_HORIZONTAL_PADDING_PX);
+  }
+  if (typeof ResizeObserver !== 'undefined') {
+    resizeObserver = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect?.width;
+      if (width && width > 0 && Math.abs(width - containerInnerWidth.value) > 1) {
+        containerInnerWidth.value = width;
+        virtualizer.value.measure();
+      }
+    });
+    resizeObserver.observe(el);
+  }
+});
+
+onUnmounted(() => {
+  resizeObserver?.disconnect();
+  resizeObserver = null;
+});
+
 watch(
-  () => [mediaStore.viewMode, mediaStore.filteredItems.length],
+  () => [mediaStore.viewMode, mediaStore.filteredItems.length, estimatedGridRowHeight.value],
   () => {
     virtualizer.value.measure();
   }
@@ -45,6 +89,43 @@ function formatDimensions(item: MediaItem): string {
 
 function handleCardClick(item: MediaItem, event: MouseEvent): void {
   mediaStore.toggleMediaSelection(item.id, event.shiftKey);
+}
+
+function isHlsItem(item: MediaItem): boolean {
+  return item.streamType === 'hls' || item.ext.toLowerCase() === 'm3u8';
+}
+
+function formatDuration(sec?: number): string {
+  if (!sec || !Number.isFinite(sec) || sec <= 0) return '--';
+  const total = Math.round(sec);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+async function openQualityDialog(item: MediaItem): Promise<void> {
+  qualityDialogItem.value = item;
+  qualityDialogRef.value?.showModal();
+  if (!mediaStore.hlsProbeMap[item.id]?.result) {
+    await mediaStore.inspectHlsVariants(item);
+  }
+}
+
+function closeQualityDialog(): void {
+  qualityDialogRef.value?.close();
+  qualityDialogItem.value = null;
+}
+
+function selectVariantAndDownload(item: MediaItem, variantUri?: string): void {
+  if (variantUri) {
+    mediaStore.setSelectedHlsVariant(item.id, variantUri);
+  }
+  closeQualityDialog();
+  void mediaStore.downloadSingleItem(item, false);
 }
 </script>
 
@@ -157,6 +238,8 @@ function handleCardClick(item: MediaItem, event: MouseEvent): void {
           <div
             v-for="vRow in virtualizer.getVirtualItems()"
             :key="String(vRow.key)"
+            :data-index="vRow.index"
+            :ref="measureRowElement"
             class="absolute top-0 left-0 w-full grid grid-cols-2 gap-2.5 pb-2.5"
             :style="{ transform: `translateY(${vRow.start}px)` }"
           >
@@ -201,9 +284,14 @@ function handleCardClick(item: MediaItem, event: MouseEvent): void {
 
                 <!-- Format Badge -->
                 <span
-                  class="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold uppercase bg-canvas/90 text-ink-primary border border-line-strong/80 shadow-sm"
+                  class="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold uppercase border shadow-sm"
+                  :class="
+                    isHlsItem(item)
+                      ? 'bg-ok/20 text-ok border-ok/55'
+                      : 'bg-canvas/90 text-ink-primary border-line-strong/80'
+                  "
                 >
-                  {{ item.ext || item.type }}
+                  {{ isHlsItem(item) ? 'HLS→MP4' : item.ext || item.type }}
                 </span>
 
                 <!-- Dimensions Badge -->
@@ -247,6 +335,16 @@ function handleCardClick(item: MediaItem, event: MouseEvent): void {
                   </span>
                   <div class="flex items-center gap-1 shrink-0">
                     <button
+                      v-if="isHlsItem(item)"
+                      type="button"
+                      class="btn-ghost p-1 text-ok"
+                      title="選擇 HLS 畫質與檢視串流資訊"
+                      aria-label="選擇 HLS 畫質"
+                      @click.stop="openQualityDialog(item)"
+                    >
+                      <span class="i-lucide-sliders-horizontal text-xs" />
+                    </button>
+                    <button
                       type="button"
                       class="btn-ghost p-1"
                       :disabled="item.restricted || mediaStore.downloadingIds.has(item.id)"
@@ -260,8 +358,8 @@ function handleCardClick(item: MediaItem, event: MouseEvent): void {
                       type="button"
                       class="btn-secondary px-1.5 py-1"
                       :disabled="item.restricted || mediaStore.downloadingIds.has(item.id)"
-                      title="立即下載此檔案"
-                      aria-label="立即下載此檔案"
+                      :title="isHlsItem(item) ? '下載並合併為 MP4' : '立即下載此檔案'"
+                      :aria-label="isHlsItem(item) ? '下載並合併為 MP4' : '立即下載此檔案'"
                       @click.stop="mediaStore.downloadSingleItem(item, false)"
                     >
                       <span
@@ -285,6 +383,8 @@ function handleCardClick(item: MediaItem, event: MouseEvent): void {
           <div
             v-for="vRow in virtualizer.getVirtualItems()"
             :key="String(vRow.key)"
+            :data-index="vRow.index"
+            :ref="measureRowElement"
             class="absolute top-0 left-0 w-full pb-1.5"
             :style="{ transform: `translateY(${vRow.start}px)` }"
           >
@@ -324,9 +424,18 @@ function handleCardClick(item: MediaItem, event: MouseEvent): void {
                     {{ mediaStore.filteredItems[vRow.index].originalFilename }}
                   </span>
                   <span
-                    class="text-[10px] font-mono font-semibold uppercase px-1.5 py-0.2 rounded bg-surface-2 text-ink-secondary border border-line-subtle shrink-0"
+                    class="text-[10px] font-mono font-semibold uppercase px-1.5 py-0.2 rounded border shrink-0"
+                    :class="
+                      isHlsItem(mediaStore.filteredItems[vRow.index])
+                        ? 'bg-ok/20 text-ok border-ok/45'
+                        : 'bg-surface-2 text-ink-secondary border-line-subtle'
+                    "
                   >
-                    {{ mediaStore.filteredItems[vRow.index].ext || mediaStore.filteredItems[vRow.index].type }}
+                    {{
+                      isHlsItem(mediaStore.filteredItems[vRow.index])
+                        ? 'HLS→MP4'
+                        : mediaStore.filteredItems[vRow.index].ext || mediaStore.filteredItems[vRow.index].type
+                    }}
                   </span>
                 </div>
                 <div class="flex items-center gap-2 text-[11px] font-mono text-ink-muted mt-0.5">
@@ -343,22 +452,194 @@ function handleCardClick(item: MediaItem, event: MouseEvent): void {
                 </div>
               </div>
 
-              <button
-                type="button"
-                class="btn-secondary p-1.5 shrink-0"
-                :disabled="
-                  mediaStore.filteredItems[vRow.index].restricted ||
-                  mediaStore.downloadingIds.has(mediaStore.filteredItems[vRow.index].id)
-                "
-                title="單檔下載"
-                @click.stop="mediaStore.downloadSingleItem(mediaStore.filteredItems[vRow.index])"
-              >
-                <span class="i-lucide-arrow-down-to-line text-xs" />
-              </button>
+              <div class="flex items-center gap-1 shrink-0">
+                <button
+                  v-if="isHlsItem(mediaStore.filteredItems[vRow.index])"
+                  type="button"
+                  class="btn-ghost p-1.5 text-ok"
+                  title="選擇 HLS 畫質與檢視串流資訊"
+                  aria-label="選擇 HLS 畫質"
+                  @click.stop="openQualityDialog(mediaStore.filteredItems[vRow.index])"
+                >
+                  <span class="i-lucide-sliders-horizontal text-xs" />
+                </button>
+                <button
+                  type="button"
+                  class="btn-secondary p-1.5 shrink-0"
+                  :disabled="
+                    mediaStore.filteredItems[vRow.index].restricted ||
+                    mediaStore.downloadingIds.has(mediaStore.filteredItems[vRow.index].id)
+                  "
+                  :title="isHlsItem(mediaStore.filteredItems[vRow.index]) ? '下載並合併為 MP4' : '單檔下載'"
+                  @click.stop="mediaStore.downloadSingleItem(mediaStore.filteredItems[vRow.index])"
+                >
+                  <span class="i-lucide-arrow-down-to-line text-xs" />
+                </button>
+              </div>
             </article>
           </div>
         </template>
       </div>
     </div>
+
+    <!-- Native <dialog> for HLS Quality Selection & Stream Inspection -->
+    <dialog
+      ref="qualityDialogRef"
+      class="m-auto w-[min(92vw,340px)] rounded-lg bg-surface-1 text-ink-primary border border-line-strong p-0 shadow-2xl backdrop:bg-black/65"
+      @cancel.prevent="closeQualityDialog"
+    >
+      <div v-if="qualityDialogItem" class="p-3 space-y-2.5">
+        <div class="flex items-center justify-between gap-2 border-b border-line-subtle pb-2">
+          <div class="min-w-0">
+            <h3 class="text-xs font-semibold text-ink-primary flex items-center gap-1.5">
+              <span class="i-lucide-film text-ok text-sm" />
+              <span>HLS 畫質與串流資訊</span>
+            </h3>
+            <p class="text-[10px] font-mono text-ink-muted truncate mt-0.5" :title="qualityDialogItem.url">
+              {{ qualityDialogItem.originalFilename }}.mp4
+            </p>
+          </div>
+          <button
+            type="button"
+            class="btn-ghost p-1 text-ink-secondary"
+            aria-label="關閉"
+            @click="closeQualityDialog"
+          >
+            <span class="i-lucide-x text-sm" />
+          </button>
+        </div>
+
+        <!-- Loading -->
+        <div
+          v-if="mediaStore.hlsProbeMap[qualityDialogItem.id]?.loading"
+          class="py-6 flex flex-col items-center justify-center gap-2 text-ink-secondary"
+        >
+          <span class="i-lucide-loader-2 animate-spin text-xl text-ok" />
+          <span class="text-xs">正在解析 M3U8 播放清單…</span>
+        </div>
+
+        <!-- Error -->
+        <div
+          v-else-if="mediaStore.hlsProbeMap[qualityDialogItem.id]?.error"
+          class="rounded bg-danger/12 border border-danger/40 p-2.5 text-xs text-danger space-y-2"
+        >
+          <p>{{ mediaStore.hlsProbeMap[qualityDialogItem.id]?.error }}</p>
+          <button
+            type="button"
+            class="btn-secondary px-2 py-1 text-[11px]"
+            @click="mediaStore.inspectHlsVariants(qualityDialogItem)"
+          >
+            重新解析
+          </button>
+        </div>
+
+        <!-- Probe Result -->
+        <template v-else-if="mediaStore.hlsProbeMap[qualityDialogItem.id]?.result">
+          <div
+            v-if="mediaStore.hlsProbeMap[qualityDialogItem.id]?.result?.hasDrm"
+            class="rounded bg-danger/12 border border-danger/40 p-2 text-xs text-danger"
+          >
+            {{ mediaStore.hlsProbeMap[qualityDialogItem.id]?.result?.drmReason || '偵測到 DRM 加密，無法下載' }}
+          </div>
+
+          <!-- Master Playlist Variants -->
+          <div
+            v-else-if="mediaStore.hlsProbeMap[qualityDialogItem.id]?.result?.isMaster"
+            class="space-y-1.5 max-h-56 overflow-y-auto"
+          >
+            <p class="text-[11px] text-ink-secondary">
+              偵測到多畫質清單，選擇欲合併下載的畫質（預設最高）：
+            </p>
+            <label
+              v-for="variant in mediaStore.hlsProbeMap[qualityDialogItem.id]?.result?.variants"
+              :key="variant.uri"
+              class="flex items-center justify-between gap-2 px-2.5 py-2 rounded border cursor-pointer transition-colors"
+              :class="
+                (mediaStore.selectedHlsVariant[qualityDialogItem.id] ||
+                  mediaStore.hlsProbeMap[qualityDialogItem.id]?.result?.variants[0]?.uri) ===
+                variant.uri
+                  ? 'border-ok bg-ok/10 text-ink-primary'
+                  : 'border-line-subtle bg-canvas hover:border-line-strong text-ink-secondary'
+              "
+            >
+              <div class="flex items-center gap-2 min-w-0">
+                <input
+                  type="radio"
+                  name="hls-variant"
+                  class="accent-ok shrink-0"
+                  :checked="
+                    (mediaStore.selectedHlsVariant[qualityDialogItem.id] ||
+                      mediaStore.hlsProbeMap[qualityDialogItem.id]?.result?.variants[0]?.uri) ===
+                    variant.uri
+                  "
+                  @change="mediaStore.setSelectedHlsVariant(qualityDialogItem.id, variant.uri)"
+                />
+                <div class="min-w-0">
+                  <div class="text-xs font-medium truncate">{{ variant.label }}</div>
+                  <div class="text-[10px] font-mono text-ink-muted truncate">
+                    <template v-if="variant.width && variant.height">
+                      {{ variant.width }}×{{ variant.height }}
+                    </template>
+                    <template v-if="variant.audioUri"> · 獨立音軌自動合併</template>
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                class="btn-secondary px-2 py-1 text-[10px] shrink-0"
+                @click.stop.prevent="selectVariantAndDownload(qualityDialogItem, variant.uri)"
+              >
+                下載
+              </button>
+            </label>
+          </div>
+
+          <!-- Direct Media Playlist Summary -->
+          <div v-else class="rounded bg-canvas border border-line-subtle p-2.5 text-xs space-y-1">
+            <div class="flex items-center justify-between">
+              <span class="text-ink-secondary">分片數量</span>
+              <span class="font-mono text-ink-primary">
+                {{ mediaStore.hlsProbeMap[qualityDialogItem.id]?.result?.segmentCount ?? 0 }} 段
+              </span>
+            </div>
+            <div class="flex items-center justify-between">
+              <span class="text-ink-secondary">預估長度</span>
+              <span class="font-mono text-ink-primary">
+                {{ formatDuration(mediaStore.hlsProbeMap[qualityDialogItem.id]?.result?.totalDuration) }}
+              </span>
+            </div>
+            <div class="flex items-center justify-between">
+              <span class="text-ink-secondary">加密狀態</span>
+              <span class="font-mono text-ink-primary">
+                {{
+                  mediaStore.hlsProbeMap[qualityDialogItem.id]?.result?.isEncrypted
+                    ? 'AES-128（自動解密）'
+                    : '無加密'
+                }}
+              </span>
+            </div>
+          </div>
+        </template>
+
+        <div class="flex items-center justify-end gap-1.5 pt-1 border-t border-line-subtle">
+          <button type="button" class="btn-ghost px-2.5 py-1 text-xs" @click="closeQualityDialog">
+            取消
+          </button>
+          <button
+            type="button"
+            class="btn-primary px-3 py-1 text-xs"
+            :disabled="Boolean(mediaStore.hlsProbeMap[qualityDialogItem.id]?.result?.hasDrm)"
+            @click="
+              selectVariantAndDownload(
+                qualityDialogItem,
+                mediaStore.selectedHlsVariant[qualityDialogItem.id]
+              )
+            "
+          >
+            下載並合併為 MP4
+          </button>
+        </div>
+      </div>
+    </dialog>
   </div>
 </template>
