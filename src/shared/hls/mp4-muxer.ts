@@ -101,7 +101,7 @@ interface TrackChunkPlan {
   relativeMdatOffset: number;
 }
 
-interface NormalizedTrack {
+interface TrackHeaderFields {
   kind: 'video' | 'audio';
   trackId: number;
   timescale: number;
@@ -109,6 +109,9 @@ interface NormalizedTrack {
   durationInMovieUnits: number;
   width: number;
   height: number;
+}
+
+interface NormalizedTrack extends TrackHeaderFields {
   stsdEntry: Uint8Array;
   samples: NormalizedSample[];
   chunks: TrackChunkPlan[];
@@ -373,7 +376,7 @@ function buildMvhdBox(durationMs: number, nextTrackId: number): Uint8Array {
   );
 }
 
-function buildTkhdBox(track: NormalizedTrack): Uint8Array {
+function buildTkhdBox(track: TrackHeaderFields): Uint8Array {
   const use64 = track.durationInMovieUnits > 0xffffffff;
   const matrix = new Uint8Array([
     0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -426,7 +429,7 @@ function buildTkhdBox(track: NormalizedTrack): Uint8Array {
   );
 }
 
-function buildMdhdBox(track: NormalizedTrack): Uint8Array {
+function buildMdhdBox(track: TrackHeaderFields): Uint8Array {
   const use64 = track.durationInTrackUnits > 0xffffffff;
   const langAndPredefined = new Uint8Array([0x55, 0xc4, 0x00, 0x00]); // 'und'
 
@@ -837,3 +840,780 @@ export function muxToMp4(input: MuxMp4Input): MuxMp4Output {
 
 // Re-export i32 helper usage guard (unused lint safety if needed)
 export const __mp4MuxerInternals = { i32 };
+
+// ---------------------------------------------------------------------------
+// Streaming MP4 Muxer (ftyp + [free|mdat64] + mdat payload + moov at EOF)
+// Streams sample payloads directly to a SeekableByteSink (OPFS / Local FS)
+// while keeping only compact typed-array sample metadata (~25 B/sample) in RAM.
+// ---------------------------------------------------------------------------
+
+export interface SeekableByteSink {
+  write(data: Uint8Array): Promise<void>;
+  writeAt(offset: number, data: Uint8Array): Promise<void>;
+  close(): Promise<void>;
+  abort(): Promise<void>;
+}
+
+export interface StreamingMp4FinalizeResult {
+  totalBytes: number;
+  durationSec: number;
+  width?: number;
+  height?: number;
+}
+
+/**
+ * Fixed-block in-memory SeekableByteSink used for unit tests or environments
+ * where OPFS / File System Access API is unavailable. Uses 4 MiB blocks to avoid
+ * per-sample ArrayBuffer overhead.
+ */
+export class MemorySeekableSink implements SeekableByteSink {
+  private readonly blockSize: number;
+  private blocks: Uint8Array[] = [];
+  private length = 0;
+
+  constructor(blockSize = 4 * 1024 * 1024) {
+    this.blockSize = Math.max(4096, blockSize);
+  }
+
+  async write(data: Uint8Array): Promise<void> {
+    if (data.byteLength === 0) return;
+    await this.writeAt(this.length, data);
+  }
+
+  async writeAt(offset: number, data: Uint8Array): Promise<void> {
+    if (data.byteLength === 0) return;
+    let remaining = data.byteLength;
+    let srcOffset = 0;
+    let dstOffset = offset;
+
+    while (remaining > 0) {
+      const blockIdx = Math.floor(dstOffset / this.blockSize);
+      const inBlockOffset = dstOffset % this.blockSize;
+      while (this.blocks.length <= blockIdx) {
+        this.blocks.push(new Uint8Array(this.blockSize));
+      }
+      const copyLen = Math.min(remaining, this.blockSize - inBlockOffset);
+      this.blocks[blockIdx].set(data.subarray(srcOffset, srcOffset + copyLen), inBlockOffset);
+      srcOffset += copyLen;
+      dstOffset += copyLen;
+      remaining -= copyLen;
+    }
+
+    if (dstOffset > this.length) {
+      this.length = dstOffset;
+    }
+  }
+
+  async close(): Promise<void> {
+    // no-op for memory sink
+  }
+
+  async abort(): Promise<void> {
+    this.blocks = [];
+    this.length = 0;
+  }
+
+  get byteLength(): number {
+    return this.length;
+  }
+
+  toParts(): Uint8Array[] {
+    if (this.length === 0) return [];
+    const parts: Uint8Array[] = [];
+    let remaining = this.length;
+    for (let i = 0; i < this.blocks.length && remaining > 0; i++) {
+      const take = Math.min(remaining, this.blockSize);
+      parts.push(take === this.blockSize ? this.blocks[i] : this.blocks[i].subarray(0, take));
+      remaining -= take;
+    }
+    return parts;
+  }
+
+  toBlob(): Blob {
+    return new Blob(this.toParts() as BlobPart[], { type: 'video/mp4' });
+  }
+
+  toUint8Array(): Uint8Array {
+    return concatBytes(this.toParts());
+  }
+}
+
+class CompactSampleTable {
+  count = 0;
+  private capacity = 1024;
+  dts = new Float64Array(this.capacity);
+  pts = new Float64Array(this.capacity);
+  explicitDuration = new Uint32Array(this.capacity); // 0 means unset
+  size = new Uint32Array(this.capacity);
+  isKeyframe = new Uint8Array(this.capacity);
+
+  push(
+    dts: number,
+    pts: number,
+    duration: number | undefined,
+    size: number,
+    isKeyframe: boolean
+  ): void {
+    if (this.count >= this.capacity) {
+      const nextCap = this.capacity * 2;
+      const nextDts = new Float64Array(nextCap);
+      nextDts.set(this.dts);
+      this.dts = nextDts;
+
+      const nextPts = new Float64Array(nextCap);
+      nextPts.set(this.pts);
+      this.pts = nextPts;
+
+      const nextDur = new Uint32Array(nextCap);
+      nextDur.set(this.explicitDuration);
+      this.explicitDuration = nextDur;
+
+      const nextSize = new Uint32Array(nextCap);
+      nextSize.set(this.size);
+      this.size = nextSize;
+
+      const nextKf = new Uint8Array(nextCap);
+      nextKf.set(this.isKeyframe);
+      this.isKeyframe = nextKf;
+
+      this.capacity = nextCap;
+    }
+    const i = this.count++;
+    this.dts[i] = dts;
+    this.pts[i] = pts;
+    this.explicitDuration[i] = duration && duration > 0 ? Math.round(duration) : 0;
+    this.size[i] = size >>> 0;
+    this.isKeyframe[i] = isKeyframe ? 1 : 0;
+  }
+
+  clear(): void {
+    this.count = 0;
+    this.capacity = 0;
+    this.dts = new Float64Array(0);
+    this.pts = new Float64Array(0);
+    this.explicitDuration = new Uint32Array(0);
+    this.size = new Uint32Array(0);
+    this.isKeyframe = new Uint8Array(0);
+  }
+}
+
+interface StreamChunkRecord {
+  fileOffset: number;
+  sampleCount: number;
+}
+
+interface StreamVideoMeta {
+  codec: 'avc1' | 'hvc1' | 'raw';
+  timescale: number;
+  width: number;
+  height: number;
+  sps?: Uint8Array[];
+  pps?: Uint8Array[];
+  vps?: Uint8Array[];
+  rawStsdEntry?: Uint8Array;
+}
+
+interface StreamAudioMeta {
+  codec: 'mp4a' | 'mp3' | 'raw';
+  timescale: number;
+  sampleRate: number;
+  channelCount: number;
+  audioSpecificConfig?: Uint8Array;
+  objectTypeIndication?: number;
+  rawStsdEntry?: Uint8Array;
+}
+
+function normalizeCompactSamples(
+  table: CompactSampleTable,
+  timescale: number,
+  fallbackStep: number,
+  baseShift: number
+): { durations: Uint32Array; cts: Int32Array; totalDuration: number } {
+  const count = table.count;
+  if (count === 0) {
+    return { durations: new Uint32Array(0), cts: new Int32Array(0), totalDuration: 0 };
+  }
+
+  const shiftedDts = new Float64Array(count);
+  const shiftedPts = new Float64Array(count);
+
+  for (let i = 0; i < count; i++) {
+    shiftedDts[i] = Math.round(table.dts[i] - baseShift);
+    shiftedPts[i] = Math.round(table.pts[i] - baseShift);
+  }
+
+  // Enforce non-decreasing DTS to prevent negative stts durations
+  for (let i = 1; i < count; i++) {
+    if (shiftedDts[i] <= shiftedDts[i - 1]) {
+      const prevDur = table.explicitDuration[i - 1];
+      const step = prevDur > 0 ? prevDur : fallbackStep;
+      const adjust = shiftedDts[i - 1] + step - shiftedDts[i];
+      shiftedDts[i] += adjust;
+      shiftedPts[i] += adjust;
+    }
+  }
+
+  // Compute median positive step for fallback
+  const maxDiff = timescale * 10;
+  let diffCount = 0;
+  for (let i = 0; i < count - 1; i++) {
+    const d = shiftedDts[i + 1] - shiftedDts[i];
+    if (d > 0 && d < maxDiff) diffCount++;
+  }
+
+  let typicalStep = fallbackStep;
+  if (diffCount > 0) {
+    const diffs = new Float64Array(diffCount);
+    let p = 0;
+    for (let i = 0; i < count - 1; i++) {
+      const d = shiftedDts[i + 1] - shiftedDts[i];
+      if (d > 0 && d < maxDiff) diffs[p++] = d;
+    }
+    diffs.sort();
+    typicalStep = diffs[Math.floor(diffCount / 2)];
+  }
+
+  const durations = new Uint32Array(count);
+  const cts = new Int32Array(count);
+  let totalDuration = 0;
+  const maxStep = Math.max(typicalStep * 20, timescale * 5);
+
+  for (let i = 0; i < count; i++) {
+    let dur: number;
+    const explicit = table.explicitDuration[i];
+    if (i < count - 1) {
+      const delta = shiftedDts[i + 1] - shiftedDts[i];
+      if (delta > 0 && delta <= maxStep) {
+        dur = delta;
+      } else if (explicit > 0) {
+        dur = explicit;
+      } else {
+        dur = typicalStep;
+      }
+    } else {
+      dur = explicit > 0 ? explicit : typicalStep;
+    }
+
+    const clampedDur = Math.max(1, Math.round(dur));
+    durations[i] = clampedDur >>> 0;
+    cts[i] = Math.round(shiftedPts[i] - shiftedDts[i]) | 0;
+    totalDuration += clampedDur;
+  }
+
+  return { durations, cts, totalDuration };
+}
+
+function buildSttsBoxFromDurations(durations: Uint32Array, count: number): Uint8Array {
+  const runs: Array<{ count: number; delta: number }> = [];
+  for (let i = 0; i < count; i++) {
+    const delta = durations[i];
+    const last = runs[runs.length - 1];
+    if (last && last.delta === delta) {
+      last.count++;
+    } else {
+      runs.push({ count: 1, delta });
+    }
+  }
+
+  const body = new Uint8Array(4 + runs.length * 8);
+  const view = new DataView(body.buffer);
+  view.setUint32(0, runs.length, false);
+  for (let i = 0; i < runs.length; i++) {
+    view.setUint32(4 + i * 8, runs[i].count, false);
+    view.setUint32(8 + i * 8, runs[i].delta, false);
+  }
+  return fullBox('stts', 0, 0, body);
+}
+
+function buildCttsBoxFromCts(cts: Int32Array, count: number): Uint8Array | null {
+  let hasNonZero = false;
+  let hasNegative = false;
+  for (let i = 0; i < count; i++) {
+    const v = cts[i];
+    if (v !== 0) hasNonZero = true;
+    if (v < 0) hasNegative = true;
+  }
+  if (!hasNonZero) return null;
+
+  const runs: Array<{ count: number; offset: number }> = [];
+  for (let i = 0; i < count; i++) {
+    const offset = cts[i];
+    const last = runs[runs.length - 1];
+    if (last && last.offset === offset) {
+      last.count++;
+    } else {
+      runs.push({ count: 1, offset });
+    }
+  }
+
+  const version = hasNegative ? 1 : 0;
+  const body = new Uint8Array(4 + runs.length * 8);
+  const view = new DataView(body.buffer);
+  view.setUint32(0, runs.length, false);
+  for (let i = 0; i < runs.length; i++) {
+    view.setUint32(4 + i * 8, runs[i].count, false);
+    if (version === 1) {
+      view.setInt32(8 + i * 8, runs[i].offset, false);
+    } else {
+      view.setUint32(8 + i * 8, runs[i].offset >>> 0, false);
+    }
+  }
+  return fullBox('ctts', version, 0, body);
+}
+
+function buildStssBoxFromKeyframes(isKeyframe: Uint8Array, count: number): Uint8Array | null {
+  let syncCount = 0;
+  for (let i = 0; i < count; i++) {
+    if (isKeyframe[i]) syncCount++;
+  }
+  if (syncCount === 0 || syncCount === count) {
+    return null;
+  }
+  const body = new Uint8Array(4 + syncCount * 4);
+  const view = new DataView(body.buffer);
+  view.setUint32(0, syncCount, false);
+  let pos = 4;
+  for (let i = 0; i < count; i++) {
+    if (isKeyframe[i]) {
+      view.setUint32(pos, i + 1, false); // 1-based sample number
+      pos += 4;
+    }
+  }
+  return fullBox('stss', 0, 0, body);
+}
+
+function buildStreamStscBox(chunks: StreamChunkRecord[]): Uint8Array {
+  const entries: Array<{ firstChunk: number; samplesPerChunk: number }> = [];
+  for (let i = 0; i < chunks.length; i++) {
+    const count = chunks[i].sampleCount;
+    const prev = entries[entries.length - 1];
+    if (!prev || prev.samplesPerChunk !== count) {
+      entries.push({ firstChunk: i + 1, samplesPerChunk: count });
+    }
+  }
+
+  const body = new Uint8Array(4 + entries.length * 12);
+  const view = new DataView(body.buffer);
+  view.setUint32(0, entries.length, false);
+  for (let i = 0; i < entries.length; i++) {
+    view.setUint32(4 + i * 12, entries[i].firstChunk, false);
+    view.setUint32(8 + i * 12, entries[i].samplesPerChunk, false);
+    view.setUint32(12 + i * 12, 1, false);
+  }
+  return fullBox('stsc', 0, 0, body);
+}
+
+function buildStszBoxFromSizes(sizes: Uint32Array, count: number): Uint8Array {
+  const body = new Uint8Array(8 + count * 4);
+  const view = new DataView(body.buffer);
+  view.setUint32(0, 0, false); // sample_size = 0 (variable)
+  view.setUint32(4, count, false);
+  for (let i = 0; i < count; i++) {
+    view.setUint32(8 + i * 4, sizes[i], false);
+  }
+  return fullBox('stsz', 0, 0, body);
+}
+
+function buildStreamChunkOffsetBox(chunks: StreamChunkRecord[], useCo64: boolean): Uint8Array {
+  if (useCo64) {
+    const body = new Uint8Array(4 + chunks.length * 8);
+    const view = new DataView(body.buffer);
+    view.setUint32(0, chunks.length, false);
+    for (let i = 0; i < chunks.length; i++) {
+      view.setBigUint64(4 + i * 8, BigInt(chunks[i].fileOffset), false);
+    }
+    return fullBox('co64', 0, 0, body);
+  }
+
+  const body = new Uint8Array(4 + chunks.length * 4);
+  const view = new DataView(body.buffer);
+  view.setUint32(0, chunks.length, false);
+  for (let i = 0; i < chunks.length; i++) {
+    view.setUint32(4 + i * 4, chunks[i].fileOffset >>> 0, false);
+  }
+  return fullBox('stco', 0, 0, body);
+}
+
+function buildFtypBox(videoBrand: 'avc1' | 'hvc1'): Uint8Array {
+  return box(
+    'ftyp',
+    asciiBytes('isom'),
+    u32(0x00000200),
+    asciiBytes('isom'),
+    asciiBytes('iso2'),
+    asciiBytes(videoBrand),
+    asciiBytes('mp41')
+  );
+}
+
+function detectVideoBrand(meta?: StreamVideoMeta): 'avc1' | 'hvc1' {
+  if (!meta) return 'avc1';
+  if (meta.codec === 'hvc1') return 'hvc1';
+  if (meta.rawStsdEntry && meta.rawStsdEntry.byteLength >= 8) {
+    const fourcc = String.fromCharCode(
+      meta.rawStsdEntry[4],
+      meta.rawStsdEntry[5],
+      meta.rawStsdEntry[6],
+      meta.rawStsdEntry[7]
+    );
+    if (fourcc === 'hvc1' || fourcc === 'hev1') return 'hvc1';
+  }
+  return 'avc1';
+}
+
+const STREAM_FTYP_SIZE = 32;
+const STREAM_MDAT_HEADER_RESERVED = 16;
+const STREAM_MDAT_DATA_START = STREAM_FTYP_SIZE + STREAM_MDAT_HEADER_RESERVED;
+
+/**
+ * Streaming ISO BMFF (.mp4) muxer that writes sample payloads directly into a
+ * SeekableByteSink as segments are demuxed, keeping only compact sample metadata
+ * in RAM. At finalize(), patches the reserved mdat header and appends moov at EOF.
+ */
+export class StreamingMp4Muxer {
+  private initialized = false;
+  private finalized = false;
+  private currentFileOffset = 0;
+  private mdatPayloadBytes = 0;
+
+  private videoMeta?: StreamVideoMeta;
+  private videoTable = new CompactSampleTable();
+  private videoChunks: StreamChunkRecord[] = [];
+  private fallbackWidth?: number;
+  private fallbackHeight?: number;
+
+  private audioMeta?: StreamAudioMeta;
+  private audioTable = new CompactSampleTable();
+  private audioChunks: StreamChunkRecord[] = [];
+
+  constructor(private readonly sink: SeekableByteSink) {}
+
+  private async ensureInitialized(): Promise<void> {
+    if (this.initialized) return;
+    this.initialized = true;
+
+    const initialFtyp = buildFtypBox('avc1');
+    const mdatPlaceholder = new Uint8Array(STREAM_MDAT_HEADER_RESERVED);
+    const view = new DataView(mdatPlaceholder.buffer);
+    view.setUint32(0, 1, false);
+    mdatPlaceholder.set(asciiBytes('mdat'), 4);
+    view.setBigUint64(8, BigInt(STREAM_MDAT_HEADER_RESERVED), false);
+
+    await this.sink.write(initialFtyp);
+    await this.sink.write(mdatPlaceholder);
+    this.currentFileOffset = STREAM_MDAT_DATA_START;
+  }
+
+  setFallbackVideoDimensions(width?: number, height?: number): void {
+    if (width && width > 0) this.fallbackWidth = width;
+    if (height && height > 0) this.fallbackHeight = height;
+  }
+
+  async appendVideoTrack(track: DemuxedVideoTrack): Promise<void> {
+    if (this.finalized) {
+      throw new Error('StreamingMp4Muxer 已完成封裝，無法再寫入視訊資料');
+    }
+
+    if (!this.videoMeta) {
+      this.videoMeta = {
+        codec: track.codec,
+        timescale: track.timescale,
+        width: track.width,
+        height: track.height,
+        sps: track.sps ? [...track.sps] : undefined,
+        pps: track.pps ? [...track.pps] : undefined,
+        vps: track.vps ? [...track.vps] : undefined,
+        rawStsdEntry: track.rawStsdEntry,
+      };
+    } else {
+      if (track.width > 0) this.videoMeta.width = track.width;
+      if (track.height > 0) this.videoMeta.height = track.height;
+      if (track.sps && track.sps.length > 0) this.videoMeta.sps = [...track.sps];
+      if (track.pps && track.pps.length > 0) this.videoMeta.pps = [...track.pps];
+      if (track.vps && track.vps.length > 0) this.videoMeta.vps = [...track.vps];
+      if (track.rawStsdEntry && track.rawStsdEntry.byteLength >= 8) {
+        this.videoMeta.rawStsdEntry = track.rawStsdEntry;
+      }
+    }
+
+    const samples = track.samples;
+    if (samples.length === 0) return;
+
+    await this.ensureInitialized();
+
+    const chunkStartOffset = this.currentFileOffset;
+    for (let i = 0; i < samples.length; i++) {
+      const sample = samples[i];
+      const byteLen = sample.data.byteLength;
+      if (byteLen > 0) {
+        await this.sink.write(sample.data);
+      }
+      this.videoTable.push(sample.dts, sample.pts, sample.duration, byteLen, sample.isKeyframe);
+      this.currentFileOffset += byteLen;
+      this.mdatPayloadBytes += byteLen;
+    }
+
+    this.videoChunks.push({
+      fileOffset: chunkStartOffset,
+      sampleCount: samples.length,
+    });
+  }
+
+  async appendAudioTrack(track: DemuxedAudioTrack): Promise<void> {
+    if (this.finalized) {
+      throw new Error('StreamingMp4Muxer 已完成封裝，無法再寫入音訊資料');
+    }
+
+    if (!this.audioMeta) {
+      this.audioMeta = {
+        codec: track.codec,
+        timescale: track.timescale,
+        sampleRate: track.sampleRate,
+        channelCount: track.channelCount,
+        audioSpecificConfig: track.audioSpecificConfig,
+        objectTypeIndication: track.objectTypeIndication,
+        rawStsdEntry: track.rawStsdEntry,
+      };
+    } else {
+      if (track.sampleRate > 0) this.audioMeta.sampleRate = track.sampleRate;
+      if (track.channelCount > 0) this.audioMeta.channelCount = track.channelCount;
+      if (track.audioSpecificConfig && track.audioSpecificConfig.byteLength > 0) {
+        this.audioMeta.audioSpecificConfig = track.audioSpecificConfig;
+      }
+      if (track.rawStsdEntry && track.rawStsdEntry.byteLength >= 8) {
+        this.audioMeta.rawStsdEntry = track.rawStsdEntry;
+      }
+    }
+
+    const samples = track.samples;
+    if (samples.length === 0) return;
+
+    await this.ensureInitialized();
+
+    const chunkStartOffset = this.currentFileOffset;
+    for (let i = 0; i < samples.length; i++) {
+      const sample = samples[i];
+      const byteLen = sample.data.byteLength;
+      if (byteLen > 0) {
+        await this.sink.write(sample.data);
+      }
+      this.audioTable.push(sample.dts, sample.pts, sample.duration, byteLen, sample.isKeyframe);
+      this.currentFileOffset += byteLen;
+      this.mdatPayloadBytes += byteLen;
+    }
+
+    this.audioChunks.push({
+      fileOffset: chunkStartOffset,
+      sampleCount: samples.length,
+    });
+  }
+
+  async finalize(): Promise<StreamingMp4FinalizeResult> {
+    if (this.finalized) {
+      throw new Error('StreamingMp4Muxer 已完成封裝');
+    }
+    this.finalized = true;
+
+    const hasVideo = Boolean(this.videoMeta && this.videoTable.count > 0);
+    const hasAudio = Boolean(this.audioMeta && this.audioTable.count > 0);
+
+    if (!hasVideo && !hasAudio) {
+      throw new Error('串流中找不到有效的影像或音訊資料，無法封裝為 MP4');
+    }
+
+    await this.ensureInitialized();
+
+    // Apply fallback variant dimensions if demuxer did not extract real dimensions
+    if (this.videoMeta) {
+      if ((!this.videoMeta.width || this.videoMeta.width === 0) && this.fallbackWidth) {
+        this.videoMeta.width = this.fallbackWidth;
+      }
+      if ((!this.videoMeta.height || this.videoMeta.height === 0) && this.fallbackHeight) {
+        this.videoMeta.height = this.fallbackHeight;
+      }
+    }
+
+    // Patch ftyp at offset 0 if codec requires hvc1 brand
+    const videoBrand = detectVideoBrand(this.videoMeta);
+    if (videoBrand !== 'avc1') {
+      await this.sink.writeAt(0, buildFtypBox(videoBrand));
+    }
+
+    // Patch reserved 16-byte mdat header at offset 32:
+    // - For <= 4 GiB payloads: 8-byte 'free' box + 8-byte 32-bit 'mdat' header (broadest parser compatibility)
+    // - For > 4 GiB payloads: 16-byte 64-bit largesize 'mdat' header
+    const mdatHeaderSlot = new Uint8Array(STREAM_MDAT_HEADER_RESERVED);
+    const headerView = new DataView(mdatHeaderSlot.buffer);
+    if (this.mdatPayloadBytes + 8 > 0xffffffff) {
+      headerView.setUint32(0, 1, false);
+      mdatHeaderSlot.set(asciiBytes('mdat'), 4);
+      headerView.setBigUint64(8, BigInt(this.mdatPayloadBytes + STREAM_MDAT_HEADER_RESERVED), false);
+    } else {
+      headerView.setUint32(0, 8, false);
+      mdatHeaderSlot.set(asciiBytes('free'), 4);
+      headerView.setUint32(8, (this.mdatPayloadBytes + 8) >>> 0, false);
+      mdatHeaderSlot.set(asciiBytes('mdat'), 12);
+    }
+    await this.sink.writeAt(STREAM_FTYP_SIZE, mdatHeaderSlot);
+
+    // Compute aligned A/V timeline shift
+    let videoShift = 0;
+    let audioShift = 0;
+    if (hasVideo && hasAudio) {
+      const firstVideoSec = this.videoTable.dts[0] / this.videoMeta!.timescale;
+      const firstAudioSec = this.audioTable.dts[0] / this.audioMeta!.timescale;
+      if (Math.abs(firstVideoSec - firstAudioSec) < 10) {
+        const commonSec = Math.min(firstVideoSec, firstAudioSec);
+        videoShift = commonSec * this.videoMeta!.timescale;
+        audioShift = commonSec * this.audioMeta!.timescale;
+      } else {
+        videoShift = this.videoTable.dts[0];
+        audioShift = this.audioTable.dts[0];
+      }
+    } else if (hasVideo) {
+      videoShift = this.videoTable.dts[0];
+    } else if (hasAudio) {
+      audioShift = this.audioTable.dts[0];
+    }
+
+    // Exact 64-bit chunk offset check
+    let maxChunkOffset = 0;
+    for (let i = 0; i < this.videoChunks.length; i++) {
+      if (this.videoChunks[i].fileOffset > maxChunkOffset) {
+        maxChunkOffset = this.videoChunks[i].fileOffset;
+      }
+    }
+    for (let i = 0; i < this.audioChunks.length; i++) {
+      if (this.audioChunks[i].fileOffset > maxChunkOffset) {
+        maxChunkOffset = this.audioChunks[i].fileOffset;
+      }
+    }
+    const useCo64 = maxChunkOffset > 0xffffffff;
+
+    const trakBoxes: Uint8Array[] = [];
+    let nextTrackId = 1;
+    let movieDurationMs = 0;
+
+    if (hasVideo) {
+      const v = this.videoMeta!;
+      const fallbackStep = Math.max(1, Math.round(v.timescale / 30));
+      const { durations, cts, totalDuration } = normalizeCompactSamples(
+        this.videoTable,
+        v.timescale,
+        fallbackStep,
+        videoShift
+      );
+      const durationInMovieUnits = Math.max(
+        1,
+        Math.round((totalDuration / v.timescale) * MOVIE_TIMESCALE)
+      );
+      movieDurationMs = Math.max(movieDurationMs, durationInMovieUnits);
+
+      const header: TrackHeaderFields = {
+        kind: 'video',
+        trackId: nextTrackId++,
+        timescale: v.timescale,
+        durationInTrackUnits: totalDuration,
+        durationInMovieUnits,
+        width: v.width || this.fallbackWidth || 1280,
+        height: v.height || this.fallbackHeight || 720,
+      };
+
+      const stsdEntry = buildVisualSampleEntry({
+        ...v,
+        width: header.width,
+        height: header.height,
+        samples: [],
+      });
+
+      const stsd = fullBox('stsd', 0, 0, u32(1), stsdEntry);
+      const stts = buildSttsBoxFromDurations(durations, this.videoTable.count);
+      const ctts = buildCttsBoxFromCts(cts, this.videoTable.count);
+      const stss = buildStssBoxFromKeyframes(this.videoTable.isKeyframe, this.videoTable.count);
+      const stsc = buildStreamStscBox(this.videoChunks);
+      const stsz = buildStszBoxFromSizes(this.videoTable.size, this.videoTable.count);
+      const chunkOffsets = buildStreamChunkOffsetBox(this.videoChunks, useCo64);
+
+      const stblParts: Uint8Array[] = [stsd, stts];
+      if (ctts) stblParts.push(ctts);
+      if (stss) stblParts.push(stss);
+      stblParts.push(stsc, stsz, chunkOffsets);
+
+      const urlBox = fullBox('url ', 0, 1);
+      const dref = fullBox('dref', 0, 0, u32(1), urlBox);
+      const dinf = box('dinf', dref);
+      const stbl = box('stbl', ...stblParts);
+      const minf = box('minf', fullBox('vmhd', 0, 1, new Uint8Array(8)), dinf, stbl);
+      const mdia = box('mdia', buildMdhdBox(header), buildHdlrBox('video'), minf);
+      trakBoxes.push(box('trak', buildTkhdBox(header), mdia));
+    }
+
+    if (hasAudio) {
+      const a = this.audioMeta!;
+      const fallbackStep = Math.max(1, Math.round((1024 * a.timescale) / (a.sampleRate || 48000)));
+      const { durations, totalDuration } = normalizeCompactSamples(
+        this.audioTable,
+        a.timescale,
+        fallbackStep,
+        audioShift
+      );
+      const durationInMovieUnits = Math.max(
+        1,
+        Math.round((totalDuration / a.timescale) * MOVIE_TIMESCALE)
+      );
+      movieDurationMs = Math.max(movieDurationMs, durationInMovieUnits);
+
+      const header: TrackHeaderFields = {
+        kind: 'audio',
+        trackId: nextTrackId++,
+        timescale: a.timescale,
+        durationInTrackUnits: totalDuration,
+        durationInMovieUnits,
+        width: 0,
+        height: 0,
+      };
+
+      const stsdEntry = buildAudioSampleEntry({
+        ...a,
+        samples: [],
+      });
+
+      const stsd = fullBox('stsd', 0, 0, u32(1), stsdEntry);
+      const stts = buildSttsBoxFromDurations(durations, this.audioTable.count);
+      const stsc = buildStreamStscBox(this.audioChunks);
+      const stsz = buildStszBoxFromSizes(this.audioTable.size, this.audioTable.count);
+      const chunkOffsets = buildStreamChunkOffsetBox(this.audioChunks, useCo64);
+
+      const urlBox = fullBox('url ', 0, 1);
+      const dref = fullBox('dref', 0, 0, u32(1), urlBox);
+      const dinf = box('dinf', dref);
+      const stbl = box('stbl', stsd, stts, stsc, stsz, chunkOffsets);
+      const minf = box('minf', fullBox('smhd', 0, 0, new Uint8Array(4)), dinf, stbl);
+      const mdia = box('mdia', buildMdhdBox(header), buildHdlrBox('audio'), minf);
+      trakBoxes.push(box('trak', buildTkhdBox(header), mdia));
+    }
+
+    const mvhd = buildMvhdBox(movieDurationMs, nextTrackId);
+    const moov = box('moov', mvhd, ...trakBoxes);
+
+    await this.sink.write(moov);
+    const totalBytes = this.currentFileOffset + moov.byteLength;
+    await this.sink.close();
+
+    const width = this.videoMeta?.width || this.fallbackWidth;
+    const height = this.videoMeta?.height || this.fallbackHeight;
+
+    // Release sample metadata tables promptly
+    this.videoTable.clear();
+    this.audioTable.clear();
+    this.videoChunks = [];
+    this.audioChunks = [];
+
+    return {
+      totalBytes,
+      durationSec: movieDurationMs / MOVIE_TIMESCALE,
+      width,
+      height,
+    };
+  }
+}

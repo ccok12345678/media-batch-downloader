@@ -3,8 +3,9 @@ import { parseM3u8 } from '@/shared/hls/m3u8-parser';
 import { buildAes128Iv, decryptAes128Cbc } from '@/shared/hls/hls-crypto';
 import { parseH264SpsDimensions, TsDemuxer } from '@/shared/hls/ts-demuxer';
 import { Fmp4Demuxer } from '@/shared/hls/fmp4-demuxer';
-import { muxToMp4 } from '@/shared/hls/mp4-muxer';
-import { downloadAndMuxHls } from '@/shared/hls/hls-downloader';
+import { MemorySeekableSink, muxToMp4, StreamingMp4Muxer } from '@/shared/hls/mp4-muxer';
+import { downloadAndMuxHls, downloadAndMuxHlsToSink } from '@/shared/hls/hls-downloader';
+import { BufferedFileWritableSink } from '@/shared/fs-access';
 import { isHlsNetworkRequest } from '@/background/hls-sniffer';
 import { buildBatchRenamePlan } from '@/shared/rename-engine';
 import { DEFAULT_USER_SETTINGS } from '@/shared/storage';
@@ -552,5 +553,316 @@ seg0.ts
     );
     expect(plan.entries[0].targetFilename).toBe('episode_01.mp4');
     expect(plan.entries[0].ext).toBe('mp4');
+  });
+
+  it('streams demuxed MPEG-TS segments via TsDemuxer.drain() and StreamingMp4Muxer with valid mdat/moov offsets across discontinuities', async () => {
+    const seg0 = buildSyntheticTsSegment(90_000, true);
+    const seg1 = buildSyntheticTsSegment(0, true); // discontinuity resets raw PTS to 0
+
+    // Reference non-streaming demux for expected sample payloads
+    const refDemuxer = new TsDemuxer();
+    refDemuxer.appendSegment(seg0);
+    refDemuxer.markDiscontinuity();
+    refDemuxer.appendSegment(seg1);
+    const refDemuxed = refDemuxer.finish();
+
+    // Streaming demux + StreamingMp4Muxer
+    const sink = new MemorySeekableSink(1024);
+    const muxer = new StreamingMp4Muxer(sink);
+    const streamDemuxer = new TsDemuxer();
+
+    streamDemuxer.appendSegment(seg0);
+    const d0 = streamDemuxer.drain();
+    if (d0.video) await muxer.appendVideoTrack(d0.video);
+    if (d0.audio) await muxer.appendAudioTrack(d0.audio);
+
+    streamDemuxer.markDiscontinuity();
+    streamDemuxer.appendSegment(seg1);
+    const d1 = streamDemuxer.drain();
+    if (d1.video) await muxer.appendVideoTrack(d1.video);
+    if (d1.audio) await muxer.appendAudioTrack(d1.audio);
+
+    const finalized = await muxer.finalize();
+    const mp4Bytes = sink.toUint8Array();
+
+    expect(finalized.totalBytes).toBe(mp4Bytes.byteLength);
+    expect(finalized.width).toBe(320);
+    expect(finalized.height).toBe(240);
+    expect(readTopLevelBoxTypes(mp4Bytes)).toEqual(['ftyp', 'free', 'mdat', 'moov']);
+    expect(asciiContains(mp4Bytes, 'avc1')).toBe(true);
+    expect(asciiContains(mp4Bytes, 'avcC')).toBe(true);
+    expect(asciiContains(mp4Bytes, 'mp4a')).toBe(true);
+    expect(asciiContains(mp4Bytes, 'esds')).toBe(true);
+    expect(asciiContains(mp4Bytes, 'ctts')).toBe(true);
+    expect(asciiContains(mp4Bytes, 'stss')).toBe(true);
+
+    // Verify stco + stsz pointers in moov actually recover the exact video sample bytes from mdat
+    const view = new DataView(mp4Bytes.buffer, mp4Bytes.byteOffset, mp4Bytes.byteLength);
+    const findChildBox = (start: number, end: number, targetType: string) => {
+      let pos = start;
+      while (pos + 8 <= end) {
+        const size = view.getUint32(pos, false);
+        const type = String.fromCharCode(
+          mp4Bytes[pos + 4],
+          mp4Bytes[pos + 5],
+          mp4Bytes[pos + 6],
+          mp4Bytes[pos + 7]
+        );
+        if (size < 8 || pos + size > end) break;
+        if (type === targetType) return { start: pos, end: pos + size, size };
+        pos += size;
+      }
+      return null;
+    };
+
+    const moov = findChildBox(0, mp4Bytes.byteLength, 'moov')!;
+    expect(moov).not.toBeNull();
+    const videoTrak = findChildBox(moov.start + 8, moov.end, 'trak')!;
+    const mdia = findChildBox(videoTrak.start + 8, videoTrak.end, 'mdia')!;
+    const minf = findChildBox(mdia.start + 8, mdia.end, 'minf')!;
+    const stbl = findChildBox(minf.start + 8, minf.end, 'stbl')!;
+    const stsz = findChildBox(stbl.start + 8, stbl.end, 'stsz')!;
+    const stco = findChildBox(stbl.start + 8, stbl.end, 'stco')!;
+
+    const sampleCount = view.getUint32(stsz.start + 16, false);
+    expect(sampleCount).toBe(refDemuxed.video!.samples.length);
+
+    const chunkCount = view.getUint32(stco.start + 12, false);
+    expect(chunkCount).toBe(2);
+
+    // Chunk 0 has 2 video samples from seg0, Chunk 1 has 2 video samples from seg1
+    const chunk0Offset = view.getUint32(stco.start + 16, false);
+    const chunk1Offset = view.getUint32(stco.start + 20, false);
+    const s0Size = view.getUint32(stsz.start + 20, false);
+    const s1Size = view.getUint32(stsz.start + 24, false);
+    const s2Size = view.getUint32(stsz.start + 28, false);
+    const s3Size = view.getUint32(stsz.start + 32, false);
+
+    expect(mp4Bytes.subarray(chunk0Offset, chunk0Offset + s0Size)).toEqual(refDemuxed.video!.samples[0].data);
+    expect(mp4Bytes.subarray(chunk0Offset + s0Size, chunk0Offset + s0Size + s1Size)).toEqual(
+      refDemuxed.video!.samples[1].data
+    );
+    expect(mp4Bytes.subarray(chunk1Offset, chunk1Offset + s2Size)).toEqual(refDemuxed.video!.samples[2].data);
+    expect(mp4Bytes.subarray(chunk1Offset + s2Size, chunk1Offset + s2Size + s3Size)).toEqual(
+      refDemuxed.video!.samples[3].data
+    );
+  });
+
+  it('streams downloadAndMuxHlsToSink with out-of-order segment completion, AES-128 key dedup, and interleaved separate audio', async () => {
+    const keyBytes = new Uint8Array(16).fill(0x5a);
+    const cryptoKey = await crypto.subtle.importKey('raw', keyBytes, { name: 'AES-CBC' }, false, [
+      'encrypt',
+    ]);
+
+    const encryptSeg = async (plain: Uint8Array, seq: number): Promise<Uint8Array> => {
+      const iv = buildAes128Iv(seq);
+      return new Uint8Array(
+        await crypto.subtle.encrypt({ name: 'AES-CBC', iv }, cryptoKey, plain as BufferSource)
+      );
+    };
+
+    const seg0Enc = await encryptSeg(buildSyntheticTsSegment(0, false), 0);
+    const seg1Enc = await encryptSeg(buildSyntheticTsSegment(6000, false), 1);
+    const seg2Enc = await encryptSeg(buildSyntheticTsSegment(12000, false), 2);
+    const aud0 = makeAdtsFrame(new Uint8Array([0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c]));
+    const aud1 = makeAdtsFrame(new Uint8Array([0x21, 0x10, 0x05, 0x61, 0x8c, 0x1d]));
+
+    const masterM3u8 = [
+      '#EXTM3U',
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Main",DEFAULT=YES,URI="audio.m3u8"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,AUDIO="aud"',
+      'video.m3u8',
+    ].join('\n');
+
+    const videoM3u8 = [
+      '#EXTM3U',
+      '#EXT-X-TARGETDURATION:4',
+      '#EXT-X-MEDIA-SEQUENCE:0',
+      '#EXT-X-KEY:METHOD=AES-128,URI="key.bin"',
+      '#EXTINF:4.0,',
+      'seg0.ts',
+      '#EXTINF:4.0,',
+      'seg1.ts',
+      '#EXTINF:4.0,',
+      'seg2.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+
+    const audioM3u8 = [
+      '#EXTM3U',
+      '#EXT-X-TARGETDURATION:4',
+      '#EXTINF:4.0,',
+      'aud0.aac',
+      '#EXTINF:4.0,',
+      'aud1.aac',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+
+    const mockResponses: Record<string, string | Uint8Array> = {
+      'https://stream.test/master.m3u8': masterM3u8,
+      'https://stream.test/video.m3u8': videoM3u8,
+      'https://stream.test/audio.m3u8': audioM3u8,
+      'https://stream.test/key.bin': keyBytes,
+      'https://stream.test/seg0.ts': seg0Enc,
+      'https://stream.test/seg1.ts': seg1Enc,
+      'https://stream.test/seg2.ts': seg2Enc,
+      'https://stream.test/aud0.aac': aud0,
+      'https://stream.test/aud1.aac': aud1,
+    };
+
+    let keyFetchCount = 0;
+    const fetcher = async (url: string): Promise<Response> => {
+      if (url === 'https://stream.test/key.bin') {
+        keyFetchCount++;
+      }
+      // Deliberately delay seg0 so seg1/seg2/aud0 finish out-of-order first
+      if (url === 'https://stream.test/seg0.ts') {
+        await new Promise((r) => setTimeout(r, 35));
+      } else if (url === 'https://stream.test/seg1.ts') {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      const payload = mockResponses[url];
+      if (!payload) return new Response('Not Found', { status: 404 });
+      if (typeof payload === 'string') {
+        return new Response(payload, { status: 200 });
+      }
+      return new Response(payload.slice().buffer, { status: 200 });
+    };
+
+    const sink = new MemorySeekableSink(4096);
+    const phases: string[] = [];
+    const result = await downloadAndMuxHlsToSink({
+      playlistUrl: 'https://stream.test/master.m3u8',
+      concurrency: 4,
+      fetcher,
+      sink,
+      onProgress: (p) => phases.push(p.phase),
+    });
+
+    expect(keyFetchCount).toBe(1);
+    expect(result.isEncrypted).toBe(true);
+    expect(result.hasSeparateAudio).toBe(true);
+    expect(result.segmentCount).toBe(5);
+    expect(result.totalBytes).toBe(sink.byteLength);
+    expect(phases).toContain('probing');
+    expect(phases).toContain('downloading');
+    expect(phases).toContain('muxing');
+
+    const mp4Bytes = sink.toUint8Array();
+    expect(readTopLevelBoxTypes(mp4Bytes)).toEqual(['ftyp', 'free', 'mdat', 'moov']);
+    expect(asciiContains(mp4Bytes, 'avc1')).toBe(true);
+    expect(asciiContains(mp4Bytes, 'mp4a')).toBe(true);
+  });
+
+  it('coalesces writes and supports writeAt patching + EOF seek in BufferedFileWritableSink', async () => {
+    // Mock FileSystemWritableFileStream backed by a growable byte array
+    let backing = new Uint8Array(0);
+    let cursor = 0;
+    let writeCalls = 0;
+    let seekCalls = 0;
+    let closed = false;
+
+    const ensureSize = (size: number) => {
+      if (size <= backing.byteLength) return;
+      const next = new Uint8Array(size);
+      next.set(backing);
+      backing = next;
+    };
+
+    const mockWritable = {
+      async seek(pos: number) {
+        seekCalls++;
+        cursor = pos;
+      },
+      async write(data: BufferSource | { type: 'write'; position?: number; data: BufferSource }) {
+        writeCalls++;
+        if (typeof data === 'object' && 'type' in data && data.type === 'write') {
+          const pos = data.position ?? cursor;
+          const bytes =
+            data.data instanceof Uint8Array
+              ? data.data
+              : new Uint8Array(data.data as ArrayBuffer);
+          ensureSize(pos + bytes.byteLength);
+          backing.set(bytes, pos);
+          cursor = pos + bytes.byteLength;
+        } else {
+          const bytes =
+            data instanceof Uint8Array ? data : new Uint8Array(data as ArrayBuffer);
+          ensureSize(cursor + bytes.byteLength);
+          backing.set(bytes, cursor);
+          cursor += bytes.byteLength;
+        }
+      },
+      async close() {
+        closed = true;
+      },
+      async abort() {
+        closed = true;
+      },
+    } as unknown as FileSystemWritableFileStream;
+
+    // Stream the exact same segments into both MemorySeekableSink and BufferedFileWritableSink
+    const seg0 = buildSyntheticTsSegment(0, true);
+    const seg1 = buildSyntheticTsSegment(6000, true);
+
+    const memSink = new MemorySeekableSink(4096);
+    const fileSink = new BufferedFileWritableSink(mockWritable, 64 * 1024);
+
+    const runWithSink = async (targetSink: MemorySeekableSink | BufferedFileWritableSink) => {
+      const demuxer = new TsDemuxer();
+      const muxer = new StreamingMp4Muxer(targetSink);
+      for (const seg of [seg0, seg1]) {
+        demuxer.appendSegment(seg);
+        const drained = demuxer.drain();
+        if (drained.video) await muxer.appendVideoTrack(drained.video);
+        if (drained.audio) await muxer.appendAudioTrack(drained.audio);
+      }
+      return muxer.finalize();
+    };
+
+    const [memRes, fileRes] = await Promise.all([runWithSink(memSink), runWithSink(fileSink)]);
+
+    expect(closed).toBe(true);
+    expect(fileRes.totalBytes).toBe(memRes.totalBytes);
+    expect(backing).toEqual(memSink.toUint8Array());
+    // Sequential writes + 1 mdat header patch + 1 moov append should coalesce to <= 3 write calls
+    expect(writeCalls).toBeLessThanOrEqual(3);
+    expect(seekCalls).toBe(1);
+  });
+
+  it('aborts downloadAndMuxHlsToSink cleanly without hanging when AbortSignal fires', async () => {
+    const controller = new AbortController();
+    const mediaM3u8 = [
+      '#EXTM3U',
+      '#EXT-X-TARGETDURATION:4',
+      '#EXTINF:4.0,',
+      'seg0.ts',
+      '#EXTINF:4.0,',
+      'seg1.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+
+    const fetcher = async (url: string, init?: RequestInit): Promise<Response> => {
+      if (url.endsWith('.m3u8')) {
+        return new Response(mediaM3u8, { status: 200 });
+      }
+      if (url.endsWith('seg0.ts')) {
+        controller.abort();
+      }
+      if (init?.signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      return new Response(buildSyntheticTsSegment(0, true).slice().buffer, { status: 200 });
+    };
+
+    const sink = new MemorySeekableSink(4096);
+    await expect(
+      downloadAndMuxHlsToSink({
+        playlistUrl: 'https://stream.test/list.m3u8',
+        signal: controller.signal,
+        fetcher,
+        sink,
+      })
+    ).rejects.toMatchObject({ name: 'AbortError' });
   });
 });

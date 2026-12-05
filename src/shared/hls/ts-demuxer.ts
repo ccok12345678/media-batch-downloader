@@ -400,6 +400,12 @@ export class TsDemuxer {
   private lastRawAudioPts: number | null = null;
   private audioWrapOffset = 0;
 
+  private lastVideoSampleDts: number | null = null;
+  private lastVideoSampleStep = 3000;
+  private lastAudioSampleDts: number | null = null;
+  private lastAudioSamplePts: number | null = null;
+  private lastAudioSampleStep = 1920;
+
   private discontinuityVideoOffset = 0;
   private discontinuityAudioOffset = 0;
   private pendingDiscontinuity = false;
@@ -435,27 +441,40 @@ export class TsDemuxer {
     }
   }
 
-  private applyDiscontinuityOffset(): void {
-    if (this.videoSamples.length > 0) {
-      const last = this.videoSamples[this.videoSamples.length - 1];
-      const step = this.estimateSampleStep(this.videoSamples, 3000);
-      this.discontinuityVideoOffset = last.dts + step;
+  private pushVideoSample(sample: DemuxedSample): void {
+    if (this.lastVideoSampleDts !== null) {
+      const diff = sample.dts - this.lastVideoSampleDts;
+      if (diff > 0 && diff < TS_TIMESCALE * 5) {
+        this.lastVideoSampleStep = diff;
+      }
     }
-    if (this.audioSamples.length > 0) {
-      const last = this.audioSamples[this.audioSamples.length - 1];
-      const step = this.estimateSampleStep(this.audioSamples, 1920);
-      this.discontinuityAudioOffset = last.dts + step;
+    this.lastVideoSampleDts = sample.dts;
+    this.videoSamples.push(sample);
+  }
+
+  private pushAudioSample(sample: DemuxedSample): void {
+    if (this.lastAudioSampleDts !== null) {
+      const diff = sample.dts - this.lastAudioSampleDts;
+      if (diff > 0 && diff < TS_TIMESCALE * 5) {
+        this.lastAudioSampleStep = diff;
+      }
+    }
+    this.lastAudioSampleDts = sample.dts;
+    this.lastAudioSamplePts = sample.pts;
+    this.audioSamples.push(sample);
+  }
+
+  private applyDiscontinuityOffset(): void {
+    if (this.lastVideoSampleDts !== null) {
+      this.discontinuityVideoOffset = this.lastVideoSampleDts + this.lastVideoSampleStep;
+    }
+    if (this.lastAudioSampleDts !== null) {
+      this.discontinuityAudioOffset = this.lastAudioSampleDts + this.lastAudioSampleStep;
     }
     this.lastRawVideoDts = null;
     this.videoWrapOffset = 0;
     this.lastRawAudioPts = null;
     this.audioWrapOffset = 0;
-  }
-
-  private estimateSampleStep(samples: DemuxedSample[], fallback: number): number {
-    if (samples.length < 2) return fallback;
-    const diff = samples[samples.length - 1].dts - samples[samples.length - 2].dts;
-    return diff > 0 && diff < TS_TIMESCALE * 5 ? diff : fallback;
   }
 
   private unwrapVideoTs(rawTs: number): number {
@@ -725,7 +744,7 @@ export class TsDemuxer {
     const dts = this.unwrapVideoTs(effectiveRawDts);
     const pts = this.unwrapVideoPtsWithDts(effectiveRawPts, effectiveRawDts, dts);
 
-    this.videoSamples.push({
+    this.pushVideoSample({
       data: packLengthPrefixedNalus(sampleNalus),
       dts,
       pts,
@@ -737,9 +756,8 @@ export class TsDemuxer {
     const basePts =
       rawPts !== null
         ? this.unwrapAudioTs(rawPts)
-        : this.audioSamples.length > 0
-          ? this.audioSamples[this.audioSamples.length - 1].pts +
-            this.estimateSampleStep(this.audioSamples, 1920)
+        : this.lastAudioSamplePts !== null
+          ? this.lastAudioSamplePts + this.lastAudioSampleStep
           : this.discontinuityAudioOffset;
 
     if (this.audioCodec === 'mp4a') {
@@ -748,7 +766,7 @@ export class TsDemuxer {
       // Raw MP3 PES fallback
       if (!this.audioSampleRate) this.audioSampleRate = 44100;
       if (!this.audioChannels) this.audioChannels = 2;
-      this.audioSamples.push({
+      this.pushAudioSample({
         data: esData.slice(),
         dts: basePts,
         pts: basePts,
@@ -763,10 +781,9 @@ export class TsDemuxer {
     let basePts: number;
     if (typeof privTimestamp === 'number' && Number.isFinite(privTimestamp)) {
       basePts = this.unwrapAudioTs(privTimestamp);
-    } else if (this.audioSamples.length > 0) {
-      const last = this.audioSamples[this.audioSamples.length - 1];
+    } else if (this.lastAudioSamplePts !== null) {
       const step = this.audioSampleRate > 0 ? Math.round((1024 * TS_TIMESCALE) / this.audioSampleRate) : 1920;
-      basePts = last.pts + step;
+      basePts = this.lastAudioSamplePts + step;
     } else {
       basePts = this.discontinuityAudioOffset;
     }
@@ -820,7 +837,7 @@ export class TsDemuxer {
       const framePts = Math.round(basePts + frameIndex * frameDuration90k);
       const payload = buf.slice(pos + headerLen, pos + frameLength);
 
-      this.audioSamples.push({
+      this.pushAudioSample({
         data: payload,
         dts: framePts,
         pts: framePts,
@@ -833,8 +850,24 @@ export class TsDemuxer {
     }
   }
 
+  /**
+   * Drains all samples accumulated since the previous drain() call, allowing
+   * streaming muxers to write segment payloads to disk and immediately release RAM.
+   */
+  drain(): DemuxResult {
+    this.flushPes();
+    const result = this.buildDemuxResult();
+    this.videoSamples = [];
+    this.audioSamples = [];
+    return result;
+  }
+
   finish(): DemuxResult {
     this.flushPes();
+    return this.buildDemuxResult();
+  }
+
+  private buildDemuxResult(): DemuxResult {
     const result: DemuxResult = {};
 
     if (this.videoSamples.length > 0) {

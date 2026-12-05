@@ -43,20 +43,31 @@ export function buildAes128Iv(mediaSequence: number, explicitIvHex?: string): Ui
   return iv;
 }
 
-function toExactArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  const copy = new Uint8Array(bytes.byteLength);
+function toArrayBufferView(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  if (bytes.buffer instanceof ArrayBuffer) {
+    return bytes as Uint8Array<ArrayBuffer>;
+  }
+  const copy = new Uint8Array(new ArrayBuffer(bytes.byteLength));
   copy.set(bytes);
-  return copy.buffer;
+  return copy;
+}
+
+export async function importAes128Key(keyBytes: Uint8Array): Promise<CryptoKey> {
+  if (keyBytes.byteLength !== 16) {
+    throw new Error(`無效的 AES-128 金鑰長度：預期 16 bytes，實際 ${keyBytes.byteLength} bytes`);
+  }
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) {
+    throw new Error('目前環境不支援 Web Crypto API，無法解密 AES-128 串流');
+  }
+  return subtle.importKey('raw', toArrayBufferView(keyBytes), { name: 'AES-CBC' }, false, ['decrypt']);
 }
 
 export async function decryptAes128Cbc(
   ciphertext: Uint8Array,
-  keyBytes: Uint8Array,
+  keyOrBytes: Uint8Array | CryptoKey,
   iv: Uint8Array
 ): Promise<Uint8Array> {
-  if (keyBytes.byteLength !== 16) {
-    throw new Error(`無效的 AES-128 金鑰長度：預期 16 bytes，實際 ${keyBytes.byteLength} bytes`);
-  }
   if (iv.byteLength !== 16) {
     throw new Error(`無效的 AES-128 IV 長度：預期 16 bytes，實際 ${iv.byteLength} bytes`);
   }
@@ -69,18 +80,13 @@ export async function decryptAes128Cbc(
     throw new Error('目前環境不支援 Web Crypto API，無法解密 AES-128 串流');
   }
 
-  const cryptoKey = await subtle.importKey(
-    'raw',
-    toExactArrayBuffer(keyBytes),
-    { name: 'AES-CBC' },
-    false,
-    ['decrypt']
-  );
+  const cryptoKey =
+    keyOrBytes instanceof Uint8Array ? await importAes128Key(keyOrBytes) : keyOrBytes;
 
   const decrypted = await subtle.decrypt(
-    { name: 'AES-CBC', iv: toExactArrayBuffer(iv) },
+    { name: 'AES-CBC', iv: toArrayBufferView(iv) },
     cryptoKey,
-    toExactArrayBuffer(ciphertext)
+    toArrayBufferView(ciphertext)
   );
 
   return new Uint8Array(decrypted);

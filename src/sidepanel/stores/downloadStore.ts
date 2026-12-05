@@ -2,8 +2,16 @@ import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 import type { ConflictAction, DownloadQueueState, DownloadTask } from '@/shared/types';
 import { STORAGE_KEYS } from '@/shared/storage';
-import { downloadAndMuxHls, type HlsDownloadPhase } from '@/shared/hls/hls-downloader';
-import { writeChunksToLocalDirectory } from '@/shared/fs-access';
+import { downloadAndMuxHlsToSink, type HlsDownloadPhase } from '@/shared/hls/hls-downloader';
+import { MemorySeekableSink } from '@/shared/hls/mp4-muxer';
+import {
+  cleanupStaleOpfsTempFiles,
+  isOpfsSupported,
+  openLocalDirectoryWritable,
+  openOpfsTempWritable,
+  type LocalWritableTarget,
+  type OpfsTempWritableHandle,
+} from '@/shared/fs-access';
 import { extractDomain } from '@/shared/url-utils';
 import { sendRuntimeMessage } from '../utils/runtime';
 
@@ -53,7 +61,13 @@ interface HlsRuntimeController {
   ruleId: number;
 }
 
-const HLS_MAX_CONCURRENT_JOBS = 2;
+interface PendingBlobDownload {
+  blobUrl: string;
+  cleanup?: () => Promise<void>;
+  monitorTimer?: number;
+}
+
+const HLS_MAX_CONCURRENT_JOBS = 1;
 let nextRuleSeq = 1;
 
 function buildRuleDomains(url: string, variantUri?: string): string[] {
@@ -83,7 +97,8 @@ export const useDownloadStore = defineStore('downloads', () => {
   const isBusy = ref(false);
 
   const hlsControllers = new Map<string, HlsRuntimeController>();
-  const pendingBlobUrls = new Map<number, string>();
+  const pendingBlobDownloads = new Map<number, PendingBlobDownload>();
+  const earlyFinishedDownloadIds = new Map<number, number>();
 
   let pollTimer: number | null = null;
   let storageListenerBound = false;
@@ -269,6 +284,56 @@ export const useDownloadStore = defineStore('downloads', () => {
     else stopPolling();
   }
 
+  function releasePendingBlobDownload(downloadId: number): void {
+    const entry = pendingBlobDownloads.get(downloadId);
+    if (!entry) return;
+    pendingBlobDownloads.delete(downloadId);
+    if (entry.monitorTimer !== undefined) {
+      window.clearInterval(entry.monitorTimer);
+    }
+    URL.revokeObjectURL(entry.blobUrl);
+    void entry.cleanup?.();
+  }
+
+  async function registerPendingBlobDownload(
+    downloadId: number,
+    blobUrl: string,
+    cleanup?: () => Promise<void>
+  ): Promise<void> {
+    if (earlyFinishedDownloadIds.has(downloadId)) {
+      earlyFinishedDownloadIds.delete(downloadId);
+      URL.revokeObjectURL(blobUrl);
+      await cleanup?.();
+      return;
+    }
+
+    const monitorTimer = window.setInterval(() => {
+      void (async () => {
+        try {
+          const items = await chrome.downloads.search({ id: downloadId });
+          const item = items[0];
+          if (!item || item.state === 'complete' || item.state === 'interrupted') {
+            releasePendingBlobDownload(downloadId);
+          }
+        } catch {
+          // ignore transient search errors
+        }
+      })();
+    }, 30_000);
+
+    pendingBlobDownloads.set(downloadId, { blobUrl, cleanup, monitorTimer });
+
+    try {
+      const items = await chrome.downloads.search({ id: downloadId });
+      const item = items[0];
+      if (item && (item.state === 'complete' || item.state === 'interrupted')) {
+        releasePendingBlobDownload(downloadId);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   async function init(): Promise<void> {
     if (!storageListenerBound) {
       storageListenerBound = true;
@@ -281,14 +346,20 @@ export const useDownloadStore = defineStore('downloads', () => {
     if (!downloadChangeListenerBound && chrome.downloads?.onChanged) {
       downloadChangeListenerBound = true;
       chrome.downloads.onChanged.addListener((delta) => {
-        const blobUrl = pendingBlobUrls.get(delta.id);
-        if (!blobUrl) return;
         if (delta.state?.current === 'complete' || delta.state?.current === 'interrupted') {
-          URL.revokeObjectURL(blobUrl);
-          pendingBlobUrls.delete(delta.id);
+          if (pendingBlobDownloads.has(delta.id)) {
+            releasePendingBlobDownload(delta.id);
+          } else {
+            const now = Date.now();
+            earlyFinishedDownloadIds.set(delta.id, now);
+            for (const [id, ts] of earlyFinishedDownloadIds.entries()) {
+              if (now - ts > 60_000) earlyFinishedDownloadIds.delete(id);
+            }
+          }
         }
       });
     }
+    void cleanupStaleOpfsTempFiles();
     await fetchQueueState();
   }
 
@@ -345,6 +416,10 @@ export const useDownloadStore = defineStore('downloads', () => {
     };
 
     let refererRuleInstalled = false;
+    let localTarget: LocalWritableTarget | null = null;
+    let opfsTemp: OpfsTempWritableHandle | null = null;
+    let memoryFallbackSink: MemorySeekableSink | null = null;
+
     try {
       if (task.hlsReferer) {
         const domains = buildRuleDomains(task.url, task.variantUri);
@@ -361,12 +436,32 @@ export const useDownloadStore = defineStore('downloads', () => {
         }
       }
 
-      const result = await downloadAndMuxHls({
+      if (ctrl.localDirHandle) {
+        localTarget = await openLocalDirectoryWritable(
+          ctrl.localDirHandle,
+          task.targetRelativePath,
+          'mp4'
+        );
+      } else if (isOpfsSupported()) {
+        try {
+          opfsTemp = await openOpfsTempWritable('hls');
+        } catch (opfsErr) {
+          console.warn('[downloadStore] Failed to open OPFS temp file, falling back to memory sink:', opfsErr);
+          memoryFallbackSink = new MemorySeekableSink();
+        }
+      } else {
+        memoryFallbackSink = new MemorySeekableSink();
+      }
+
+      const activeSink = localTarget?.sink ?? opfsTemp?.sink ?? memoryFallbackSink!;
+
+      const result = await downloadAndMuxHlsToSink({
         playlistUrl: task.url,
         variantUri: task.variantUri,
         concurrency: Math.max(3, Math.min(8, concurrency.value * 2)),
         signal: abort.signal,
         waitIfPaused,
+        sink: activeSink,
         onProgress: (p) => {
           task.hlsPhase = p.phase;
           task.hlsDetail = p.detail;
@@ -379,27 +474,56 @@ export const useDownloadStore = defineStore('downloads', () => {
       });
 
       if (abort.signal.aborted) {
+        if (localTarget) {
+          await localTarget.cleanupOnAbort();
+          localTarget = null;
+        }
+        if (opfsTemp) {
+          await opfsTemp.dispose();
+          opfsTemp = null;
+        }
+        if (memoryFallbackSink) {
+          await memoryFallbackSink.abort();
+          memoryFallbackSink = null;
+        }
         task.status = 'cancelled';
+        task.hlsDetail = '已取消';
         return;
       }
 
       task.hlsPhase = 'saving';
       task.hlsPercent = 98;
       task.hlsDetail = '正在儲存 MP4 檔案…';
-      task.totalBytes = result.mp4.totalBytes;
+      task.totalBytes = result.totalBytes;
 
-      if (ctrl.localDirHandle) {
-        const written = await writeChunksToLocalDirectory(
-          ctrl.localDirHandle,
-          task.targetRelativePath,
-          result.mp4.parts,
-          'mp4'
-        );
-        task.localFsWrittenPath = written.finalPath;
-        task.bytesReceived = written.bytesWritten;
-        task.totalBytes = written.bytesWritten;
-      } else {
-        const blob = result.mp4.toBlob();
+      if (localTarget) {
+        task.localFsWrittenPath = localTarget.finalPath;
+        task.bytesReceived = result.totalBytes;
+        task.totalBytes = result.totalBytes;
+        localTarget = null;
+      } else if (opfsTemp) {
+        const tempHandle = opfsTemp;
+        const file = await tempHandle.getFile();
+        const blobUrl = URL.createObjectURL(file);
+        try {
+          const downloadId = await chrome.downloads.download({
+            url: blobUrl,
+            filename: task.targetRelativePath,
+            conflictAction: task.conflictAction,
+            saveAs: Boolean(task.saveAs),
+          });
+          task.chromeDownloadId = downloadId;
+          opfsTemp = null; // Ownership transferred to pendingBlobDownloads cleanup
+          await registerPendingBlobDownload(downloadId, blobUrl, () => tempHandle.dispose());
+        } catch (dlErr) {
+          URL.revokeObjectURL(blobUrl);
+          throw dlErr;
+        }
+        task.bytesReceived = result.totalBytes;
+      } else if (memoryFallbackSink) {
+        const blob = memoryFallbackSink.toBlob();
+        await memoryFallbackSink.abort();
+        memoryFallbackSink = null;
         const blobUrl = URL.createObjectURL(blob);
         try {
           const downloadId = await chrome.downloads.download({
@@ -409,19 +533,12 @@ export const useDownloadStore = defineStore('downloads', () => {
             saveAs: Boolean(task.saveAs),
           });
           task.chromeDownloadId = downloadId;
-          pendingBlobUrls.set(downloadId, blobUrl);
-          // Safety cleanup in case onChanged never fires (e.g. side panel stays open long)
-          window.setTimeout(() => {
-            if (pendingBlobUrls.get(downloadId) === blobUrl) {
-              URL.revokeObjectURL(blobUrl);
-              pendingBlobUrls.delete(downloadId);
-            }
-          }, 10 * 60 * 1000);
+          await registerPendingBlobDownload(downloadId, blobUrl);
         } catch (dlErr) {
           URL.revokeObjectURL(blobUrl);
           throw dlErr;
         }
-        task.bytesReceived = result.mp4.totalBytes;
+        task.bytesReceived = result.totalBytes;
       }
 
       task.status = 'completed';
@@ -430,6 +547,16 @@ export const useDownloadStore = defineStore('downloads', () => {
       task.hlsDetail = `已完成合併（${result.segmentCount} 分片${result.isEncrypted ? ' · AES-128' : ''}）`;
       task.completedAt = Date.now();
     } catch (err) {
+      if (localTarget) {
+        await localTarget.cleanupOnAbort().catch(() => {});
+      }
+      if (opfsTemp) {
+        await opfsTemp.dispose().catch(() => {});
+      }
+      if (memoryFallbackSink) {
+        await memoryFallbackSink.abort().catch(() => {});
+      }
+
       if (abort.signal.aborted || (err as { name?: string })?.name === 'AbortError') {
         task.status = 'cancelled';
         task.hlsDetail = '已取消';
@@ -440,6 +567,10 @@ export const useDownloadStore = defineStore('downloads', () => {
       }
       task.speedBps = 0;
     } finally {
+      ctrl.resumeWaiters.length = 0;
+      if (task.status === 'completed') {
+        hlsControllers.delete(task.taskId);
+      }
       if (refererRuleInstalled) {
         await sendRuntimeMessage({
           type: 'CLEAR_HLS_REFERER_RULE',
@@ -658,10 +789,10 @@ export const useDownloadStore = defineStore('downloads', () => {
     for (const ctrl of hlsControllers.values()) {
       ctrl.abort.abort();
     }
-    for (const url of pendingBlobUrls.values()) {
-      URL.revokeObjectURL(url);
+    for (const downloadId of Array.from(pendingBlobDownloads.keys())) {
+      releasePendingBlobDownload(downloadId);
     }
-    pendingBlobUrls.clear();
+    earlyFinishedDownloadIds.clear();
   }
 
   return {

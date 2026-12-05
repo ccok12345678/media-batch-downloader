@@ -74,11 +74,22 @@ export function isFmp4Buffer(data: Uint8Array): boolean {
   return type === 'ftyp' || type === 'styp' || type === 'moof' || type === 'moov' || type === 'sidx';
 }
 
+export interface Fmp4DemuxerOptions {
+  /**
+   * When true, sample data uses zero-copy subarray() views into the segment buffer.
+   * Only enable when samples are drained and copied/written immediately after each segment.
+   */
+  zeroCopySubarray?: boolean;
+}
+
 export class Fmp4Demuxer {
   private tracks = new Map<number, TrackInitMetadata>();
   private samplesByTrack = new Map<number, DemuxedSample[]>();
+  private lastSampleMetaByTrack = new Map<number, { dts: number; duration?: number }>();
   private discontinuityOffsetByTrack = new Map<number, number>();
   private pendingDiscontinuity = false;
+
+  constructor(private readonly options?: Fmp4DemuxerOptions) {}
 
   markDiscontinuity(): void {
     this.pendingDiscontinuity = true;
@@ -211,12 +222,9 @@ export class Fmp4Demuxer {
     }
 
     if (this.pendingDiscontinuity) {
-      for (const [trackId, samples] of this.samplesByTrack.entries()) {
-        if (samples.length > 0) {
-          const last = samples[samples.length - 1];
-          const step = last.duration ?? 1;
-          this.discontinuityOffsetByTrack.set(trackId, last.dts + step);
-        }
+      for (const [trackId, last] of this.lastSampleMetaByTrack.entries()) {
+        const step = last.duration ?? 1;
+        this.discontinuityOffsetByTrack.set(trackId, last.dts + step);
       }
       this.pendingDiscontinuity = false;
     }
@@ -284,28 +292,27 @@ export class Fmp4Demuxer {
     const defaultFlags = hasDefaultFlags ? view.getUint32(pos, false) : meta.defaultSampleFlags;
 
     // tfdt: baseMediaDecodeTime
-    let baseDecodeTime = 0;
+    const discOffset = this.discontinuityOffsetByTrack.get(trackId) ?? 0;
+    let currentDts = discOffset;
     const tfdt = findBox(trafChildren, 'tfdt');
     if (tfdt) {
       const tfdtStart = tfdt.start + tfdt.headerSize;
       const tfdtVersion = data[tfdtStart];
-      baseDecodeTime =
+      const baseDecodeTime =
         tfdtVersion === 1
           ? Number(view.getBigUint64(tfdtStart + 4, false))
           : view.getUint32(tfdtStart + 4, false);
+      currentDts = baseDecodeTime + discOffset;
     } else {
-      const existing = this.samplesByTrack.get(trackId);
-      if (existing && existing.length > 0) {
-        const last = existing[existing.length - 1];
-        baseDecodeTime = last.dts + (last.duration ?? defaultDuration);
+      const last = this.lastSampleMetaByTrack.get(trackId);
+      if (last) {
+        currentDts = last.dts + (last.duration ?? defaultDuration);
       }
     }
 
-    const discOffset = this.discontinuityOffsetByTrack.get(trackId) ?? 0;
     const trackSamples = this.samplesByTrack.get(trackId) ?? [];
     this.samplesByTrack.set(trackId, trackSamples);
 
-    let currentDts = baseDecodeTime + discOffset;
     let runningDataOffset = mdatBox ? mdatBox.start + mdatBox.headerSize : baseDataOffset;
 
     for (const trun of trafChildren) {
@@ -357,7 +364,9 @@ export class Fmp4Demuxer {
         }
 
         if (sampleDataPos >= 0 && sampleDataPos + size <= data.byteLength && size > 0) {
-          const sampleBytes = data.slice(sampleDataPos, sampleDataPos + size);
+          const sampleBytes = this.options?.zeroCopySubarray
+            ? data.subarray(sampleDataPos, sampleDataPos + size)
+            : data.slice(sampleDataPos, sampleDataPos + size);
           const isNonSync = ((sampleFlags >>> 16) & 0x01) !== 0;
           const isKeyframe = meta.handlerType === 'soun' ? true : !isNonSync;
 
@@ -368,6 +377,7 @@ export class Fmp4Demuxer {
             duration,
             isKeyframe,
           });
+          this.lastSampleMetaByTrack.set(trackId, { dts: currentDts, duration });
         }
 
         sampleDataPos += size;
@@ -378,7 +388,23 @@ export class Fmp4Demuxer {
     }
   }
 
+  /**
+   * Drains all samples accumulated since the previous drain() call, allowing
+   * streaming muxers to flush segment payloads to disk and immediately release RAM.
+   */
+  drain(): DemuxResult {
+    const result = this.buildDemuxResult();
+    for (const trackId of this.samplesByTrack.keys()) {
+      this.samplesByTrack.set(trackId, []);
+    }
+    return result;
+  }
+
   finish(): DemuxResult {
+    return this.buildDemuxResult();
+  }
+
+  private buildDemuxResult(): DemuxResult {
     const result: DemuxResult = {};
 
     for (const meta of this.tracks.values()) {
