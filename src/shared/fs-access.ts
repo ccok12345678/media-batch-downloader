@@ -1,9 +1,12 @@
 import { sanitizeFilenameWithExt, sanitizeRelativeSubdir } from './rename-engine';
 import { extFromMime } from './url-utils';
+import type { SeekableByteSink } from './hls/mp4-muxer';
 
 const DB_NAME = 'media-batch-fs-handles';
 const STORE_NAME = 'handles';
 const DB_VERSION = 1;
+const OPFS_TEMP_DIR = 'hls-temp';
+const DEFAULT_WRITE_BUFFER_BYTES = 4 * 1024 * 1024; // 4 MiB
 export const DEFAULT_LOCAL_DIR_KEY = 'defaultLocalDir';
 
 interface FileSystemPermissionDescriptor {
@@ -13,6 +16,7 @@ interface FileSystemPermissionDescriptor {
 interface ExtendedDirectoryHandle extends FileSystemDirectoryHandle {
   queryPermission?: (desc?: FileSystemPermissionDescriptor) => Promise<PermissionState>;
   requestPermission?: (desc?: FileSystemPermissionDescriptor) => Promise<PermissionState>;
+  entries?: () => AsyncIterableIterator<[string, FileSystemHandle]>;
 }
 
 interface WindowWithDirectoryPicker extends Window {
@@ -191,12 +195,115 @@ export async function streamUrlToLocalDirectory(
   };
 }
 
-export async function writeChunksToLocalDirectory(
+function toArrayBufferView(data: Uint8Array): Uint8Array<ArrayBuffer> {
+  if (data.buffer instanceof ArrayBuffer) {
+    return data as Uint8Array<ArrayBuffer>;
+  }
+  const copy = new Uint8Array(new ArrayBuffer(data.byteLength));
+  copy.set(data);
+  return copy;
+}
+
+/**
+ * Coalesces small sequential writes (such as per-frame MP4 samples) into 4 MiB
+ * chunks before flushing to FileSystemWritableFileStream, while safely supporting
+ * random-access writeAt() for patching the mdat header before appending moov.
+ */
+export class BufferedFileWritableSink implements SeekableByteSink {
+  private readonly buffer: Uint8Array<ArrayBuffer>;
+  private bufLen = 0;
+  private flushedLength = 0;
+  private fileCursor = 0;
+  private closed = false;
+  private aborted = false;
+
+  constructor(
+    private readonly writable: FileSystemWritableFileStream,
+    bufferBytes = DEFAULT_WRITE_BUFFER_BYTES
+  ) {
+    this.buffer = new Uint8Array(new ArrayBuffer(Math.max(64 * 1024, bufferBytes)));
+  }
+
+  private async flushBuffer(): Promise<void> {
+    if (this.bufLen === 0) return;
+    if (this.fileCursor !== this.flushedLength) {
+      await this.writable.seek(this.flushedLength);
+      this.fileCursor = this.flushedLength;
+    }
+    await this.writable.write(this.buffer.subarray(0, this.bufLen));
+    this.flushedLength += this.bufLen;
+    this.fileCursor = this.flushedLength;
+    this.bufLen = 0;
+  }
+
+  async write(data: Uint8Array): Promise<void> {
+    if (this.closed || this.aborted || data.byteLength === 0) return;
+
+    if (this.bufLen + data.byteLength <= this.buffer.byteLength) {
+      this.buffer.set(data, this.bufLen);
+      this.bufLen += data.byteLength;
+      if (this.bufLen === this.buffer.byteLength) {
+        await this.flushBuffer();
+      }
+      return;
+    }
+
+    await this.flushBuffer();
+
+    if (data.byteLength >= this.buffer.byteLength) {
+      if (this.fileCursor !== this.flushedLength) {
+        await this.writable.seek(this.flushedLength);
+        this.fileCursor = this.flushedLength;
+      }
+      await this.writable.write(toArrayBufferView(data));
+      this.flushedLength += data.byteLength;
+      this.fileCursor = this.flushedLength;
+    } else {
+      this.buffer.set(data, 0);
+      this.bufLen = data.byteLength;
+    }
+  }
+
+  async writeAt(offset: number, data: Uint8Array): Promise<void> {
+    if (this.closed || this.aborted || data.byteLength === 0) return;
+    await this.flushBuffer();
+    await this.writable.write({
+      type: 'write',
+      position: offset,
+      data: toArrayBufferView(data),
+    });
+    this.fileCursor = offset + data.byteLength;
+    if (this.fileCursor > this.flushedLength) {
+      this.flushedLength = this.fileCursor;
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.closed || this.aborted) return;
+    this.closed = true;
+    await this.flushBuffer();
+    await this.writable.close();
+  }
+
+  async abort(): Promise<void> {
+    if (this.closed || this.aborted) return;
+    this.aborted = true;
+    this.bufLen = 0;
+    await this.writable.abort();
+  }
+}
+
+export interface LocalWritableTarget {
+  sink: SeekableByteSink;
+  finalPath: string;
+  cleanupOnAbort: () => Promise<void>;
+}
+
+async function resolveDirectoryAndFilename(
   rootHandle: FileSystemDirectoryHandle,
   relativePath: string,
-  chunks: Uint8Array[],
-  defaultExt = 'mp4'
-): Promise<{ finalPath: string; bytesWritten: number }> {
+  defaultExt: string
+): Promise<{ dir: FileSystemDirectoryHandle; filename: string; finalPath: string }> {
   const normalized = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
   const segments = normalized.split('/').filter(Boolean);
   const rawFile = segments.pop() || 'media';
@@ -212,27 +319,209 @@ export async function writeChunksToLocalDirectory(
     }
   }
 
-  const fileHandle = await currentDir.getFileHandle(filename, { create: true });
+  return {
+    dir: currentDir,
+    filename,
+    finalPath: safeSubdir ? `${safeSubdir}/${filename}` : filename,
+  };
+}
+
+export async function openLocalDirectoryWritable(
+  rootHandle: FileSystemDirectoryHandle,
+  relativePath: string,
+  defaultExt = 'mp4'
+): Promise<LocalWritableTarget> {
+  const { dir, filename, finalPath } = await resolveDirectoryAndFilename(
+    rootHandle,
+    relativePath,
+    defaultExt
+  );
+
+  let existedBefore = false;
+  try {
+    await dir.getFileHandle(filename);
+    existedBefore = true;
+  } catch {
+    existedBefore = false;
+  }
+
+  const fileHandle = await dir.getFileHandle(filename, { create: true });
   const writable = await fileHandle.createWritable();
+  const sink = new BufferedFileWritableSink(writable);
+
+  return {
+    sink,
+    finalPath,
+    cleanupOnAbort: async () => {
+      await sink.abort().catch(() => {});
+      if (!existedBefore) {
+        await dir.removeEntry(filename).catch(() => {});
+      }
+    },
+  };
+}
+
+export async function writeChunksToLocalDirectory(
+  rootHandle: FileSystemDirectoryHandle,
+  relativePath: string,
+  chunks: Uint8Array[],
+  defaultExt = 'mp4'
+): Promise<{ finalPath: string; bytesWritten: number }> {
+  const target = await openLocalDirectoryWritable(rootHandle, relativePath, defaultExt);
 
   let bytesWritten = 0;
   try {
     for (let i = 0; i < chunks.length; i++) {
       const chunk = chunks[i];
       if (chunk.byteLength === 0) continue;
-      const copy = new Uint8Array(chunk.byteLength);
-      copy.set(chunk);
-      await writable.write(copy);
+      await target.sink.write(chunk);
       bytesWritten += chunk.byteLength;
     }
-    await writable.close();
+    await target.sink.close();
   } catch (err) {
-    await writable.abort();
+    await target.cleanupOnAbort();
     throw err;
   }
 
   return {
-    finalPath: safeSubdir ? `${safeSubdir}/${filename}` : filename,
+    finalPath: target.finalPath,
     bytesWritten,
   };
+}
+
+export function isOpfsSupported(): boolean {
+  return (
+    typeof navigator !== 'undefined' &&
+    typeof navigator.storage?.getDirectory === 'function'
+  );
+}
+
+async function acquireOpfsLock(name: string): Promise<() => void> {
+  const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
+  if (!locks || typeof locks.request !== 'function') {
+    return () => {};
+  }
+
+  let releaseLock!: () => void;
+  const holdPromise = new Promise<void>((resolve) => {
+    releaseLock = resolve;
+  });
+
+  await new Promise<void>((resolveAcquired) => {
+    void locks
+      .request(`hls-opfs:${name}`, async () => {
+        resolveAcquired();
+        await holdPromise;
+      })
+      .catch(() => {
+        resolveAcquired();
+      });
+  });
+
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    releaseLock();
+  };
+}
+
+export interface OpfsTempWritableHandle {
+  filename: string;
+  sink: SeekableByteSink;
+  /** Returns a disk-backed File reference after sink.close() has completed */
+  getFile: () => Promise<File>;
+  /** Deletes the OPFS temp file and releases its Web Lock (idempotent) */
+  dispose: () => Promise<void>;
+}
+
+export async function openOpfsTempWritable(prefix = 'hls'): Promise<OpfsTempWritableHandle> {
+  if (!isOpfsSupported()) {
+    throw new Error('目前環境不支援 Origin Private File System (OPFS)');
+  }
+
+  const root = await navigator.storage.getDirectory();
+  const dir = await root.getDirectoryHandle(OPFS_TEMP_DIR, { create: true });
+  const filename = `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.mp4`;
+
+  const releaseLock = await acquireOpfsLock(filename);
+  let sink: BufferedFileWritableSink;
+  let fileHandle: FileSystemFileHandle;
+
+  try {
+    fileHandle = await dir.getFileHandle(filename, { create: true });
+    const writable = await fileHandle.createWritable();
+    sink = new BufferedFileWritableSink(writable);
+  } catch (err) {
+    await dir.removeEntry(filename).catch(() => {});
+    releaseLock();
+    throw err;
+  }
+
+  let disposed = false;
+  const dispose = async (): Promise<void> => {
+    if (disposed) return;
+    disposed = true;
+    try {
+      await sink.abort().catch(() => {});
+      await dir.removeEntry(filename).catch(() => {});
+    } finally {
+      releaseLock();
+    }
+  };
+
+  return {
+    filename,
+    sink,
+    getFile: () => fileHandle.getFile(),
+    dispose,
+  };
+}
+
+/**
+ * Removes orphaned OPFS temp files left behind by closed or crashed extension sessions.
+ * Uses Web Locks (ifAvailable) so files actively used by another open panel are untouched.
+ */
+export async function cleanupStaleOpfsTempFiles(): Promise<void> {
+  if (!isOpfsSupported()) return;
+
+  try {
+    const root = await navigator.storage.getDirectory();
+    let dir: ExtendedDirectoryHandle;
+    try {
+      dir = (await root.getDirectoryHandle(OPFS_TEMP_DIR)) as ExtendedDirectoryHandle;
+    } catch {
+      return; // Temp directory does not exist yet
+    }
+
+    if (typeof dir.entries !== 'function') return;
+
+    const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
+    const staleThresholdMs = 30 * 60 * 1000;
+    const now = Date.now();
+
+    for await (const [name, handle] of dir.entries()) {
+      if (handle.kind !== 'file') continue;
+
+      if (locks && typeof locks.request === 'function') {
+        await locks
+          .request(`hls-opfs:${name}`, { ifAvailable: true }, async (lock) => {
+            if (!lock) return;
+            await dir.removeEntry(name).catch(() => {});
+          })
+          .catch(() => {});
+      } else {
+        try {
+          const file = await (handle as FileSystemFileHandle).getFile();
+          if (now - file.lastModified > staleThresholdMs) {
+            await dir.removeEntry(name).catch(() => {});
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[fs-access] Failed to cleanup stale OPFS temp files:', err);
+  }
 }
