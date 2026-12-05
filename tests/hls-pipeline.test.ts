@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { parseM3u8 } from '@/shared/hls/m3u8-parser';
 import { buildAes128Iv, decryptAes128Cbc } from '@/shared/hls/hls-crypto';
-import { parseH264SpsDimensions, TsDemuxer } from '@/shared/hls/ts-demuxer';
+import { parseH264SpsDimensions, splitAnnexBNalus, TsDemuxer } from '@/shared/hls/ts-demuxer';
 import { Fmp4Demuxer } from '@/shared/hls/fmp4-demuxer';
 import { MemorySeekableSink, muxToMp4, StreamingMp4Muxer } from '@/shared/hls/mp4-muxer';
 import { downloadAndMuxHls, downloadAndMuxHlsToSink } from '@/shared/hls/hls-downloader';
@@ -864,5 +864,197 @@ seg0.ts
         sink,
       })
     ).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('reassembles unaligned video PES packets, split start codes, and preserves trailing 00 00 03 00 emulation prevention', () => {
+    const pmtPid = 0x100;
+    const videoPid = 0x101;
+
+    // Frame 0 (IDR) ends with emulation prevention `00 00 03 00` and spills across PES #0 -> PES #1
+    const idrNalu = new Uint8Array([
+      0x65, 0x88, 0x84, 0x00, 0x37, 0xff, 0xaa, 0xbb, 0xcc, 0xdd, 0x00, 0x00, 0x03, 0x00,
+    ]);
+    // Frame 1 (P-slice) has its start code split (`00 00` | `01`) between PES #1 and PES #2
+    const pNalu = new Uint8Array([0x41, 0x9a, 0x24, 0x6c, 0x43, 0x7f, 0xfe, 0xa7, 0x84]);
+    // Frame 2 (B-slice)
+    const bNalu = new Uint8Array([0x41, 0x9e, 0x42, 0x78, 0x85, 0x7f, 0x11, 0x22]);
+
+    // Verify splitAnnexBNalus itself preserves `00 00 03 00` followed by extra trailing 00 padding
+    const annexBCheck = new Uint8Array([
+      0x00, 0x00, 0x00, 0x01, ...idrNalu, 0x00, // extra Annex-B trailing_zero_8bits
+      0x00, 0x00, 0x00, 0x01, ...pNalu,
+    ]);
+    const split = splitAnnexBNalus(annexBCheck);
+    expect(split).toHaveLength(2);
+    expect(split[0]).toEqual(idrNalu);
+    expect(split[1]).toEqual(pNalu);
+
+    // Build unaligned PES payloads mimicking ISO 13818-1 data_alignment_indicator = 0
+    // PES #0: AUD + SPS + PPS + first 8 bytes of IDR
+    const pes0Es = new Uint8Array([
+      0x00, 0x00, 0x00, 0x01, 0x09, 0xf0,
+      0x00, 0x00, 0x00, 0x01, ...SAMPLE_H264_SPS,
+      0x00, 0x00, 0x00, 0x01, ...SAMPLE_H264_PPS,
+      0x00, 0x00, 0x00, 0x01, ...idrNalu.subarray(0, 8),
+    ]);
+    // PES #1: remaining 6 bytes of IDR (ending with 00 00 03 00) + AUD + first 2 bytes of split start code (`00 00`)
+    const pes1Es = new Uint8Array([
+      ...idrNalu.subarray(8),
+      0x00, 0x00, 0x00, 0x01, 0x09, 0xf0,
+      0x00, 0x00,
+    ]);
+    // PES #2 (continuation PES without new AU before pNalu finishes): `01` + pNalu + AUD + bNalu
+    const pes2Es = new Uint8Array([
+      0x01, ...pNalu,
+      0x00, 0x00, 0x00, 0x01, 0x09, 0xf0,
+      0x00, 0x00, 0x00, 0x01, ...bNalu,
+    ]);
+
+    const packMultiPacketPes = (pid: number, pes: Uint8Array, startCc: number): Uint8Array[] => {
+      const pkts: Uint8Array[] = [];
+      let off = 0;
+      let cc = startCc;
+      while (off < pes.byteLength) {
+        const chunk = pes.subarray(off, Math.min(pes.byteLength, off + 184));
+        pkts.push(makeTsPacket(pid, off === 0, chunk, cc++));
+        off += chunk.byteLength;
+      }
+      return pkts;
+    };
+
+    const tsPackets: Uint8Array[] = [
+      makePatPacket(pmtPid),
+      makePmtPacket(pmtPid, videoPid),
+      ...packMultiPacketPes(videoPid, makePesPacket(0xe0, 96_000, 90_000, pes0Es), 0),
+      ...packMultiPacketPes(videoPid, makePesPacket(0xe0, 102_000, 93_000, pes1Es), 4),
+      ...packMultiPacketPes(videoPid, makePesPacket(0xe0, 99_000, 96_000, pes2Es), 8),
+    ];
+
+    const total = tsPackets.reduce((sum, p) => sum + p.byteLength, 0);
+    const seg = new Uint8Array(total);
+    let offset = 0;
+    for (const pkt of tsPackets) {
+      seg.set(pkt, offset);
+      offset += pkt.byteLength;
+    }
+
+    const demuxer = new TsDemuxer();
+    demuxer.appendSegment(seg);
+    const demuxed = demuxer.finish();
+
+    expect(demuxed.video).toBeDefined();
+    expect(demuxed.video?.samples).toHaveLength(3);
+
+    const extractSingleNalu = (avccSample: Uint8Array): Uint8Array => {
+      const len = new DataView(avccSample.buffer, avccSample.byteOffset, 4).getUint32(0, false);
+      expect(len).toBe(avccSample.byteLength - 4);
+      return avccSample.subarray(4);
+    };
+
+    expect(demuxed.video!.samples[0].isKeyframe).toBe(true);
+    expect(demuxed.video!.samples[0].dts).toBe(90_000);
+    expect(demuxed.video!.samples[0].pts).toBe(96_000);
+    expect(extractSingleNalu(demuxed.video!.samples[0].data)).toEqual(idrNalu);
+
+    expect(demuxed.video!.samples[1].isKeyframe).toBe(false);
+    expect(demuxed.video!.samples[1].dts).toBe(93_000);
+    expect(demuxed.video!.samples[1].pts).toBe(102_000);
+    expect(extractSingleNalu(demuxed.video!.samples[1].data)).toEqual(pNalu);
+
+    expect(demuxed.video!.samples[2].isKeyframe).toBe(false);
+    expect(demuxed.video!.samples[2].dts).toBe(96_000);
+    expect(demuxed.video!.samples[2].pts).toBe(99_000);
+    expect(extractSingleNalu(demuxed.video!.samples[2].data)).toEqual(bNalu);
+  });
+
+  it('reassembles ADTS AAC frames split across audio PES packets without false syncword corruption', () => {
+    const pmtPid = 0x100;
+    const videoPid = 0x101;
+    const audioPid = 0x102;
+
+    // Frame 2 deliberately embeds a false 0xFF 0xF1 syncword pattern inside its AAC payload
+    const payloads = [
+      new Uint8Array([0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c, 0x01, 0x02]),
+      new Uint8Array([0x21, 0x10, 0xff, 0xf1, 0x50, 0x80, 0x02, 0x1f, 0xfc, 0xaa, 0xbb, 0xcc]),
+      new Uint8Array([0x21, 0x10, 0x05, 0x61, 0x8c, 0x1d, 0x03, 0x04]),
+    ];
+    const adtsFrames = payloads.map((p) => makeAdtsFrame(p, 4 /* 44.1kHz */, 2));
+    const fullAudioStream = new Uint8Array(adtsFrames.reduce((s, f) => s + f.byteLength, 0));
+    let pos = 0;
+    for (const f of adtsFrames) {
+      fullAudioStream.set(f, pos);
+      pos += f.byteLength;
+    }
+
+    // Split right through the middle of ADTS frame #2 (before the embedded 0xFF 0xF1!)
+    const splitPoint = adtsFrames[0].byteLength + 8;
+    const audioPes0 = fullAudioStream.subarray(0, splitPoint);
+    const audioPes1 = fullAudioStream.subarray(splitPoint);
+
+    const frameDur90k = Math.round((1024 * 90_000) / 44_100); // 2090
+    const tsPackets: Uint8Array[] = [
+      makePatPacket(pmtPid),
+      makePmtPacket(pmtPid, videoPid, audioPid),
+      makeTsPacket(audioPid, true, makePesPacket(0xc0, 90_000, null, audioPes0), 0),
+      makeTsPacket(audioPid, true, makePesPacket(0xc0, 90_000 + frameDur90k * 2, null, audioPes1), 1),
+    ];
+
+    const seg = new Uint8Array(tsPackets.reduce((s, p) => s + p.byteLength, 0));
+    let off = 0;
+    for (const p of tsPackets) {
+      seg.set(p, off);
+      off += p.byteLength;
+    }
+
+    const demuxer = new TsDemuxer();
+    demuxer.appendSegment(seg);
+    const demuxed = demuxer.finish();
+
+    expect(demuxed.audio).toBeDefined();
+    expect(demuxed.audio?.sampleRate).toBe(44100);
+    expect(demuxed.audio?.samples).toHaveLength(3);
+    expect(demuxed.audio!.samples[0].data).toEqual(payloads[0]);
+    expect(demuxed.audio!.samples[1].data).toEqual(payloads[1]);
+    expect(demuxed.audio!.samples[2].data).toEqual(payloads[2]);
+    // Contiguous timeline without dropped-frame gap
+    expect(demuxed.audio!.samples[1].pts - demuxed.audio!.samples[0].pts).toBeCloseTo(frameDur90k, -1);
+    expect(demuxed.audio!.samples[2].pts - demuxed.audio!.samples[1].pts).toBeCloseTo(frameDur90k, -1);
+  });
+
+  it('writes ISO 14496-15 High Profile extension bytes in avcC for profile_idc 100', async () => {
+    // High Profile (0x64) 1920x1080 4:2:0 8-bit SPS
+    const highSps = new Uint8Array([
+      0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0xc0, 0x5a, 0x80, 0x80,
+      0x80, 0xa0, 0x00, 0x00, 0x7d, 0x20, 0x00, 0x1d, 0x4c, 0x01, 0xe3, 0x06, 0x32, 0xc0,
+    ]);
+    const highPps = new Uint8Array([0x68, 0xea, 0xe3, 0xf2, 0xc0]);
+    const idrSample = new Uint8Array([0x00, 0x00, 0x00, 0x05, 0x65, 0x88, 0x84, 0x21, 0xa0]);
+
+    const sink = new MemorySeekableSink(4096);
+    const muxer = new StreamingMp4Muxer(sink);
+    await muxer.appendVideoTrack({
+      codec: 'avc1',
+      timescale: 90_000,
+      width: 1920,
+      height: 1080,
+      sps: [highSps],
+      pps: [highPps],
+      samples: [{ data: idrSample, dts: 0, pts: 0, isKeyframe: true }],
+    });
+    await muxer.finalize();
+
+    const bytes = sink.toUint8Array();
+    const avccIdx = new TextDecoder('latin1').decode(bytes).indexOf('avcC');
+    expect(avccIdx).toBeGreaterThan(0);
+
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const avccSize = view.getUint32(avccIdx - 4, false);
+    const avccPayload = bytes.subarray(avccIdx + 4, avccIdx - 4 + avccSize);
+
+    // 6 header + 2 + 29 SPS + 1 + 2 + 5 PPS + 4 High Profile ext (fd f8 f8 00) = 49 bytes
+    expect(avccPayload.byteLength).toBe(49);
+    expect(Array.from(avccPayload.subarray(avccPayload.byteLength - 4))).toEqual([
+      0xfd, 0xf8, 0xf8, 0x00,
+    ]);
   });
 });

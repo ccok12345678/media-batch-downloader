@@ -216,36 +216,55 @@ export function parseH264SpsDimensions(spsNalu: Uint8Array): { width: number; he
 }
 
 /**
+ * Strips Annex-B trailing zero padding bytes (`trailing_zero_8bits`) without
+ * corrupting a valid H.264/H.265 emulation prevention sequence (`00 00 03 00`).
+ */
+function trimTrailingAnnexBZeros(data: Uint8Array, start: number, end: number): number {
+  let naluEnd = end;
+  while (naluEnd > start && data[naluEnd - 1] === 0) {
+    if (
+      naluEnd - start >= 4 &&
+      data[naluEnd - 4] === 0 &&
+      data[naluEnd - 3] === 0 &&
+      data[naluEnd - 2] === 3
+    ) {
+      break;
+    }
+    naluEnd--;
+  }
+  return naluEnd;
+}
+
+function findAnnexBStartCode(
+  data: Uint8Array,
+  from: number
+): { index: number; length: number } | null {
+  const len = data.byteLength;
+  for (let p = from; p < len - 2; p++) {
+    if (data[p] === 0 && data[p + 1] === 0) {
+      if (data[p + 2] === 1) {
+        return { index: p, length: 3 };
+      }
+      if (p + 3 < len && data[p + 2] === 0 && data[p + 3] === 1) {
+        return { index: p, length: 4 };
+      }
+    }
+  }
+  return null;
+}
+
+/**
  * Splits Annex-B byte stream into raw NAL units (without start codes).
  */
 export function splitAnnexBNalus(data: Uint8Array): Uint8Array[] {
   const nalus: Uint8Array[] = [];
   const len = data.byteLength;
-  let i = 0;
 
-  const findStartCode = (from: number): { index: number; length: number } | null => {
-    for (let p = from; p < len - 2; p++) {
-      if (data[p] === 0 && data[p + 1] === 0) {
-        if (data[p + 2] === 1) {
-          return { index: p, length: 3 };
-        }
-        if (p + 3 < len && data[p + 2] === 0 && data[p + 3] === 1) {
-          return { index: p, length: 4 };
-        }
-      }
-    }
-    return null;
-  };
-
-  let current = findStartCode(i);
+  let current = findAnnexBStartCode(data, 0);
   while (current) {
     const naluStart = current.index + current.length;
-    const next = findStartCode(naluStart);
-    let naluEnd = next ? next.index : len;
-    // Strip trailing zero padding bytes before next 4-byte start code
-    while (naluEnd > naluStart && data[naluEnd - 1] === 0) {
-      naluEnd--;
-    }
+    const next = findAnnexBStartCode(data, naluStart);
+    const naluEnd = trimTrailingAnnexBZeros(data, naluStart, next ? next.index : len);
     if (naluEnd > naluStart) {
       nalus.push(data.subarray(naluStart, naluEnd));
     }
@@ -374,6 +393,52 @@ interface PesAccumulator {
   chunks: Uint8Array[];
 }
 
+interface RawPesTimestamp {
+  rawPts: number | null;
+  rawDts: number | null;
+}
+
+interface VideoAccessUnitBuilder {
+  nalus: Uint8Array[];
+  hasVcl: boolean;
+  isKeyframe: boolean;
+  ts: RawPesTimestamp | null;
+}
+
+function peelTrailingBytes(chunks: Uint8Array[], maxBytes: number): Uint8Array {
+  let available = 0;
+  for (let i = chunks.length - 1; i >= 0 && available < maxBytes; i--) {
+    available += chunks[i].byteLength;
+  }
+  const take = Math.min(maxBytes, available);
+  if (take === 0) return new Uint8Array(0);
+
+  const out = new Uint8Array(take);
+  let remaining = take;
+  while (remaining > 0 && chunks.length > 0) {
+    const last = chunks[chunks.length - 1];
+    if (last.byteLength <= remaining) {
+      remaining -= last.byteLength;
+      out.set(last, remaining);
+      chunks.pop();
+    } else {
+      const cut = last.byteLength - remaining;
+      out.set(last.subarray(cut), 0);
+      chunks[chunks.length - 1] = last.subarray(0, cut);
+      remaining = 0;
+    }
+  }
+  return out;
+}
+
+function isValidAdtsSyncAt(buf: Uint8Array, offset: number): boolean {
+  return (
+    offset + 1 < buf.byteLength &&
+    buf[offset] === 0xff &&
+    (buf[offset + 1] & 0xf6) === 0xf0
+  );
+}
+
 export class TsDemuxer {
   private pmtPid = -1;
   private videoPid = -1;
@@ -410,11 +475,23 @@ export class TsDemuxer {
   private discontinuityAudioOffset = 0;
   private pendingDiscontinuity = false;
 
+  // Streaming Annex-B state across PES boundaries (handles ISO 13818-1 unaligned PES)
+  private hasOpenVideoNalu = false;
+  private openVideoNaluChunks: Uint8Array[] = [];
+  private openVideoNaluTs: RawPesTimestamp | null = null;
+  private currentVideoAu: VideoAccessUnitBuilder | null = null;
+
+  // Streaming ADTS remainder across PES boundaries
+  private audioAdtsRemainder: Uint8Array = new Uint8Array(0);
+  private audioRemainderPts: number | null = null;
+
   /**
    * Marks an #EXT-X-DISCONTINUITY boundary before the next segment is appended.
    */
   markDiscontinuity(): void {
     this.flushPes();
+    this.flushVideoStream();
+    this.resetAudioRemainder();
     this.pendingDiscontinuity = true;
   }
 
@@ -432,6 +509,7 @@ export class TsDemuxer {
     if (isMpegTsBuffer(segmentData)) {
       this.parseTsBuffer(segmentData);
       this.flushPes();
+      this.flushVideoStream();
       return;
     }
 
@@ -530,6 +608,12 @@ export class TsDemuxer {
       const b1 = data[offset + 1];
       const b2 = data[offset + 2];
       const b3 = data[offset + 3];
+
+      // Skip packets flagged with transport_error_indicator
+      if ((b1 & 0x80) !== 0) {
+        offset += TS_PACKET_SIZE;
+        continue;
+      }
 
       const pusi = (b1 & 0x40) !== 0;
       const pid = ((b1 & 0x1f) << 8) | b2;
@@ -653,10 +737,24 @@ export class TsDemuxer {
     if (pes.byteLength < 9) return;
     if (pes[0] !== 0x00 || pes[1] !== 0x00 || pes[2] !== 0x01) return;
 
+    const streamId = pes[3];
+    const pesPacketLength = (pes[4] << 8) | pes[5];
     const ptsDtsFlags = (pes[7] & 0xc0) >>> 6;
     const pesHeaderDataLen = pes[8];
     const dataOffset = 9 + pesHeaderDataLen;
     if (dataOffset >= pes.byteLength) return;
+
+    // Respect bounded PES_packet_length for audio streams to avoid trailing padding bytes
+    let pesEnd = pes.byteLength;
+    if (
+      pesPacketLength > 0 &&
+      streamId >= 0xc0 &&
+      streamId <= 0xdf &&
+      6 + pesPacketLength <= pes.byteLength
+    ) {
+      pesEnd = 6 + pesPacketLength;
+    }
+    if (dataOffset >= pesEnd) return;
 
     let rawPts: number | null = null;
     let rawDts: number | null = null;
@@ -669,7 +767,7 @@ export class TsDemuxer {
       rawDts = readPesTimestamp(pes, 14);
     }
 
-    const esData = pes.subarray(dataOffset);
+    const esData = pes.subarray(dataOffset, pesEnd);
 
     if (pid === this.videoPid) {
       this.handleVideoPes(esData, rawPts, rawDts);
@@ -678,78 +776,243 @@ export class TsDemuxer {
     }
   }
 
-  private handleVideoPes(esData: Uint8Array, rawPts: number | null, rawDts: number | null): void {
-    const nalus = splitAnnexBNalus(esData);
-    if (nalus.length === 0) return;
+  private isNewVideoAccessUnitNalu(nalu: Uint8Array, naluTs: RawPesTimestamp | null): boolean {
+    if (this.videoCodec === 'avc1') {
+      const nalType = nalu[0] & 0x1f;
+      // Non-VCL prefix NALUs that always precede a new Access Unit once VCL has been seen
+      if (
+        nalType === 9 || // AUD
+        nalType === 7 || // SPS
+        nalType === 8 || // PPS
+        nalType === 6 || // SEI
+        (nalType >= 14 && nalType <= 18)
+      ) {
+        return true;
+      }
+      // VCL slice NALU: new picture if first_mb_in_slice == 0 (Exp-Golomb leading 1-bit)
+      // or if this slice is the first NALU of a new timestamped PES packet
+      if (nalType >= 1 && nalType <= 5) {
+        const isFirstMb = nalu.byteLength > 1 && (nalu[1] & 0x80) !== 0;
+        return isFirstMb || naluTs !== null;
+      }
+      return false;
+    }
 
-    const sampleNalus: Uint8Array[] = [];
-    let isKeyframe = false;
+    // H.265 / HEVC
+    const nalType = (nalu[0] >>> 1) & 0x3f;
+    if (
+      nalType === 35 || // AUD
+      nalType === 32 || // VPS
+      nalType === 33 || // SPS
+      nalType === 34 || // PPS
+      nalType === 39 // PREFIX_SEI
+    ) {
+      return true;
+    }
+    if (nalType <= 31) {
+      const isFirstSlice = nalu.byteLength > 2 && (nalu[2] & 0x80) !== 0;
+      return isFirstSlice || naluTs !== null;
+    }
+    return false;
+  }
+
+  private emitCurrentVideoAu(): void {
+    const au = this.currentVideoAu;
+    this.currentVideoAu = null;
+    if (!au || au.nalus.length === 0) return;
+
+    const rawPts = au.ts?.rawPts ?? null;
+    const rawDts = au.ts?.rawDts ?? null;
+
+    let dts: number;
+    let pts: number;
+    if (rawDts !== null || rawPts !== null) {
+      const effectiveRawDts = rawDts ?? rawPts!;
+      const effectiveRawPts = rawPts ?? effectiveRawDts;
+      dts = this.unwrapVideoTs(effectiveRawDts);
+      pts = this.unwrapVideoPtsWithDts(effectiveRawPts, effectiveRawDts, dts);
+    } else if (this.lastVideoSampleDts !== null) {
+      dts = this.lastVideoSampleDts + this.lastVideoSampleStep;
+      pts = dts;
+    } else {
+      dts = this.discontinuityVideoOffset;
+      pts = dts;
+    }
+
+    this.pushVideoSample({
+      data: packLengthPrefixedNalus(au.nalus),
+      dts,
+      pts,
+      isKeyframe: au.isKeyframe,
+    });
+  }
+
+  private processCompletedVideoNalu(nalu: Uint8Array, naluTs: RawPesTimestamp | null): boolean {
+    if (nalu.byteLength === 0) return false;
+
+    if (this.currentVideoAu?.hasVcl && this.isNewVideoAccessUnitNalu(nalu, naluTs)) {
+      this.emitCurrentVideoAu();
+    }
+
+    let consumedTs = false;
+    if (!this.currentVideoAu) {
+      this.currentVideoAu = {
+        nalus: [],
+        hasVcl: false,
+        isKeyframe: false,
+        ts: naluTs,
+      };
+      consumedTs = naluTs !== null;
+    } else if (this.currentVideoAu.ts === null && naluTs !== null) {
+      this.currentVideoAu.ts = naluTs;
+      consumedTs = true;
+    }
 
     if (this.videoCodec === 'avc1') {
-      for (const nalu of nalus) {
-        const nalType = nalu[0] & 0x1f;
-        if (nalType === 7) {
-          // SPS
-          if (!this.spsList.some((s) => bytesEqual(s, nalu))) {
-            this.spsList.push(nalu.slice());
-            const dims = parseH264SpsDimensions(nalu);
-            if (dims) {
-              this.videoWidth = dims.width;
-              this.videoHeight = dims.height;
-            }
+      const nalType = nalu[0] & 0x1f;
+      if (nalType === 7) {
+        if (!this.spsList.some((s) => bytesEqual(s, nalu))) {
+          this.spsList.push(nalu.slice());
+          const dims = parseH264SpsDimensions(nalu);
+          if (dims) {
+            this.videoWidth = dims.width;
+            this.videoHeight = dims.height;
           }
-        } else if (nalType === 8) {
-          // PPS
-          if (!this.ppsList.some((p) => bytesEqual(p, nalu))) {
-            this.ppsList.push(nalu.slice());
-          }
-        } else if (nalType === 9 || nalType === 12) {
-          // AUD / Filler: omit in AVCC MP4 samples
-          continue;
-        } else {
-          if (nalType === 5) isKeyframe = true;
-          sampleNalus.push(nalu);
         }
+      } else if (nalType === 8) {
+        if (!this.ppsList.some((p) => bytesEqual(p, nalu))) {
+          this.ppsList.push(nalu.slice());
+        }
+      } else if (nalType === 9 || nalType === 12) {
+        // AUD / Filler: omit in AVCC MP4 samples (already used for AU delimitation above)
+        return consumedTs;
+      } else {
+        if (nalType >= 1 && nalType <= 5) {
+          this.currentVideoAu.hasVcl = true;
+          if (nalType === 5) this.currentVideoAu.isKeyframe = true;
+        }
+        this.currentVideoAu.nalus.push(nalu);
       }
+      return consumedTs;
+    }
+
+    // H.265 / HEVC
+    const nalType = (nalu[0] >>> 1) & 0x3f;
+    if (nalType === 32) {
+      if (!this.vpsList.some((v) => bytesEqual(v, nalu))) {
+        this.vpsList.push(nalu.slice());
+      }
+    } else if (nalType === 33) {
+      if (!this.spsList.some((s) => bytesEqual(s, nalu))) {
+        this.spsList.push(nalu.slice());
+      }
+    } else if (nalType === 34) {
+      if (!this.ppsList.some((p) => bytesEqual(p, nalu))) {
+        this.ppsList.push(nalu.slice());
+      }
+    } else if (nalType === 35 || nalType === 38) {
+      // AUD / Filler
+      return consumedTs;
     } else {
-      // H.265 / HEVC
-      for (const nalu of nalus) {
-        const nalType = (nalu[0] >>> 1) & 0x3f;
-        if (nalType === 32) {
-          if (!this.vpsList.some((v) => bytesEqual(v, nalu))) {
-            this.vpsList.push(nalu.slice());
-          }
-        } else if (nalType === 33) {
-          if (!this.spsList.some((s) => bytesEqual(s, nalu))) {
-            this.spsList.push(nalu.slice());
-          }
-        } else if (nalType === 34) {
-          if (!this.ppsList.some((p) => bytesEqual(p, nalu))) {
-            this.ppsList.push(nalu.slice());
-          }
-        } else if (nalType === 35 || nalType === 38) {
-          // AUD / Filler
-          continue;
-        } else {
-          if (nalType >= 16 && nalType <= 21) isKeyframe = true;
-          sampleNalus.push(nalu);
-        }
+      if (nalType <= 31) {
+        this.currentVideoAu.hasVcl = true;
+        if (nalType >= 16 && nalType <= 21) this.currentVideoAu.isKeyframe = true;
+      }
+      this.currentVideoAu.nalus.push(nalu);
+    }
+    return consumedTs;
+  }
+
+  private finalizeOpenVideoNalu(): void {
+    if (!this.hasOpenVideoNalu) return;
+    const chunks = this.openVideoNaluChunks;
+    const ts = this.openVideoNaluTs;
+    this.hasOpenVideoNalu = false;
+    this.openVideoNaluChunks = [];
+    this.openVideoNaluTs = null;
+
+    if (chunks.length === 0) return;
+    const raw = concatUint8Arrays(chunks);
+    const trimmedEnd = trimTrailingAnnexBZeros(raw, 0, raw.byteLength);
+    if (trimmedEnd > 0) {
+      this.processCompletedVideoNalu(
+        trimmedEnd === raw.byteLength ? raw : raw.subarray(0, trimmedEnd),
+        ts
+      );
+    }
+  }
+
+  private flushVideoStream(): void {
+    this.finalizeOpenVideoNalu();
+    this.emitCurrentVideoAu();
+  }
+
+  private resetAudioRemainder(): void {
+    this.audioAdtsRemainder = new Uint8Array(0);
+    this.audioRemainderPts = null;
+  }
+
+  private handleVideoPes(esData: Uint8Array, rawPts: number | null, rawDts: number | null): void {
+    if (esData.byteLength === 0) return;
+
+    let pesTs: RawPesTimestamp | null =
+      rawPts !== null || rawDts !== null ? { rawPts, rawDts } : null;
+
+    // Combine up to 3 trailing bytes from the currently open NALU so start codes
+    // split across a PES boundary (e.g. `00 00` | `01`) are detected cleanly.
+    let workBuf = esData;
+    if (this.hasOpenVideoNalu && this.openVideoNaluChunks.length > 0) {
+      const tail = peelTrailingBytes(this.openVideoNaluChunks, 3);
+      if (tail.byteLength > 0) {
+        const merged = new Uint8Array(tail.byteLength + esData.byteLength);
+        merged.set(tail, 0);
+        merged.set(esData, tail.byteLength);
+        workBuf = merged;
       }
     }
 
-    if (sampleNalus.length === 0) return;
+    let current = findAnnexBStartCode(workBuf, 0);
 
-    const effectiveRawDts = rawDts ?? rawPts ?? (this.lastRawVideoDts ?? 0) + 3000;
-    const effectiveRawPts = rawPts ?? effectiveRawDts;
-    const dts = this.unwrapVideoTs(effectiveRawDts);
-    const pts = this.unwrapVideoPtsWithDts(effectiveRawPts, effectiveRawDts, dts);
+    if (!current) {
+      // Entire PES payload is a continuation of the currently open NALU
+      if (this.hasOpenVideoNalu) {
+        this.openVideoNaluChunks.push(workBuf.slice());
+      }
+      return;
+    }
 
-    this.pushVideoSample({
-      data: packLengthPrefixedNalus(sampleNalus),
-      dts,
-      pts,
-      isKeyframe,
-    });
+    // Bytes preceding the first start code belong to the previously open NALU
+    if (this.hasOpenVideoNalu) {
+      if (current.index > 0) {
+        this.openVideoNaluChunks.push(workBuf.subarray(0, current.index));
+      }
+      this.finalizeOpenVideoNalu();
+    }
+
+    // Process every NALU that begins in this PES; leave the last NALU open so
+    // any trailing bytes spilling into the next PES packet are seamlessly appended.
+    while (current) {
+      const naluStart = current.index + current.length;
+      const next = findAnnexBStartCode(workBuf, naluStart);
+
+      if (next) {
+        const naluEnd = trimTrailingAnnexBZeros(workBuf, naluStart, next.index);
+        if (naluEnd > naluStart) {
+          const consumed = this.processCompletedVideoNalu(workBuf.slice(naluStart, naluEnd), pesTs);
+          if (consumed) {
+            pesTs = null; // PES timestamp applies only to the first AU commencing in this PES
+          }
+        }
+        current = next;
+      } else {
+        this.hasOpenVideoNalu = true;
+        this.openVideoNaluChunks =
+          naluStart < workBuf.byteLength ? [workBuf.slice(naluStart)] : [];
+        this.openVideoNaluTs = pesTs;
+        pesTs = null;
+        break;
+      }
+    }
   }
 
   private handleAudioPes(esData: Uint8Array, rawPts: number | null): void {
@@ -761,7 +1024,7 @@ export class TsDemuxer {
           : this.discontinuityAudioOffset;
 
     if (this.audioCodec === 'mp4a') {
-      this.extractAdtsFrames(esData, basePts);
+      this.extractAdtsFrames(esData, basePts, true);
     } else if (esData.byteLength > 0) {
       // Raw MP3 PES fallback
       if (!this.audioSampleRate) this.audioSampleRate = 44100;
@@ -789,20 +1052,33 @@ export class TsDemuxer {
     }
 
     const beforeCount = this.audioSamples.length;
-    this.extractAdtsFrames(data.subarray(offset), basePts);
+    this.extractAdtsFrames(data.subarray(offset), basePts, false);
     if (this.audioSamples.length === beforeCount && segmentDurationSec > 0) {
       // Nothing extracted
     }
   }
 
-  private extractAdtsFrames(buf: Uint8Array, basePts: number): void {
+  private extractAdtsFrames(incoming: Uint8Array, pesBasePts: number, carryRemainder: boolean): void {
+    const remLen = carryRemainder ? this.audioAdtsRemainder.byteLength : 0;
+    const remPtsStart = carryRemainder ? this.audioRemainderPts : null;
+    const buf = remLen > 0 ? concatUint8Arrays([this.audioAdtsRemainder, incoming]) : incoming;
+    if (carryRemainder) {
+      this.audioAdtsRemainder = new Uint8Array(0);
+      this.audioRemainderPts = null;
+    }
+
     const len = buf.byteLength;
     let pos = 0;
-    let frameIndex = 0;
+    let pesFrameIndex = 0;
+    let remFramePts =
+      remPtsStart ??
+      (this.lastAudioSamplePts !== null
+        ? this.lastAudioSamplePts + this.lastAudioSampleStep
+        : pesBasePts);
 
     while (pos + 7 <= len) {
-      // Find ADTS syncword 0xFFF
-      if (buf[pos] !== 0xff || (buf[pos + 1] & 0xf0) !== 0xf0) {
+      // Strict ADTS syncword: 12-bit 0xFFF + 2-bit layer == 00
+      if (!isValidAdtsSyncAt(buf, pos)) {
         pos++;
         continue;
       }
@@ -817,11 +1093,39 @@ export class TsDemuxer {
         (buf[pos + 4] << 3) |
         ((buf[pos + 5] & 0xe0) >>> 5);
 
-      if (frameLength <= headerLen || pos + frameLength > len) {
+      if (samplingFreqIdx >= ADTS_SAMPLE_RATES.length || frameLength <= headerLen || frameLength > 8191) {
+        pos++;
+        continue;
+      }
+
+      const sampleRate = ADTS_SAMPLE_RATES[samplingFreqIdx];
+      const frameDuration90k = (1024 * TS_TIMESCALE) / sampleRate;
+
+      // Frame extends past current PES buffer -> preserve bytes for the next PES packet
+      if (pos + frameLength > len) {
+        if (carryRemainder) {
+          // Guard against false syncword at a non-aligned offset inside corrupted data:
+          // only carry if sampleRate matches locked stream (or stream isn't locked yet).
+          if (this.audioSampleRate > 0 && sampleRate !== this.audioSampleRate) {
+            pos++;
+            continue;
+          }
+          const trailing = buf.slice(pos);
+          if (trailing.byteLength <= 8191) {
+            this.audioAdtsRemainder = trailing;
+            this.audioRemainderPts =
+              pos < remLen ? remFramePts : Math.round(pesBasePts + pesFrameIndex * frameDuration90k);
+          }
+        }
         break;
       }
 
-      const sampleRate = ADTS_SAMPLE_RATES[samplingFreqIdx] ?? 48000;
+      // Verify next ADTS syncword when followed by at least 2 bytes to prevent false sync matches
+      if (pos + frameLength + 2 <= len && !isValidAdtsSyncAt(buf, pos + frameLength)) {
+        pos++;
+        continue;
+      }
+
       const channels = channelConfig > 0 ? channelConfig : 2;
 
       if (!this.audioSpecificConfig) {
@@ -833,8 +1137,15 @@ export class TsDemuxer {
         this.audioSpecificConfig = asc;
       }
 
-      const frameDuration90k = (1024 * TS_TIMESCALE) / sampleRate;
-      const framePts = Math.round(basePts + frameIndex * frameDuration90k);
+      let framePts: number;
+      if (pos < remLen) {
+        framePts = Math.round(remFramePts);
+        remFramePts += frameDuration90k;
+      } else {
+        framePts = Math.round(pesBasePts + pesFrameIndex * frameDuration90k);
+        pesFrameIndex++;
+      }
+
       const payload = buf.slice(pos + headerLen, pos + frameLength);
 
       this.pushAudioSample({
@@ -845,8 +1156,16 @@ export class TsDemuxer {
         isKeyframe: true,
       });
 
-      frameIndex++;
       pos += frameLength;
+    }
+
+    // Preserve a split ADTS header (< 7 trailing bytes) across PES boundaries
+    if (carryRemainder && pos < len && pos + 7 > len && this.audioAdtsRemainder.byteLength === 0) {
+      const trailing = buf.slice(pos);
+      const step = this.audioSampleRate > 0 ? (1024 * TS_TIMESCALE) / this.audioSampleRate : this.lastAudioSampleStep;
+      this.audioAdtsRemainder = trailing;
+      this.audioRemainderPts =
+        pos < remLen ? Math.round(remFramePts) : Math.round(pesBasePts + pesFrameIndex * step);
     }
   }
 
@@ -856,6 +1175,7 @@ export class TsDemuxer {
    */
   drain(): DemuxResult {
     this.flushPes();
+    this.flushVideoStream();
     const result = this.buildDemuxResult();
     this.videoSamples = [];
     this.audioSamples = [];
@@ -864,6 +1184,8 @@ export class TsDemuxer {
 
   finish(): DemuxResult {
     this.flushPes();
+    this.flushVideoStream();
+    this.resetAudioRemainder();
     return this.buildDemuxResult();
   }
 

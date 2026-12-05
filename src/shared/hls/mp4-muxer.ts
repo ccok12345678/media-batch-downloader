@@ -193,6 +193,64 @@ function normalizeTrackSamples(
   return { normalized, totalDuration };
 }
 
+function parseAvcSpsHighProfileFields(sps: Uint8Array): {
+  chromaFormatIdc: number;
+  bitDepthLumaMinus8: number;
+  bitDepthChromaMinus8: number;
+} {
+  const defaults = { chromaFormatIdc: 1, bitDepthLumaMinus8: 0, bitDepthChromaMinus8: 0 };
+  if (sps.byteLength < 5) return defaults;
+
+  // Strip emulation prevention bytes (00 00 03) from RBSP after 1-byte NALU header
+  const rbsp: number[] = [];
+  let zeroCount = 0;
+  for (let i = 1; i < sps.byteLength; i++) {
+    const b = sps[i];
+    if (zeroCount === 2 && b === 0x03) {
+      zeroCount = 0;
+      continue;
+    }
+    rbsp.push(b);
+    zeroCount = b === 0 ? zeroCount + 1 : 0;
+  }
+  if (rbsp.length < 4) return defaults;
+
+  let bitPos = 24; // skip profile_idc(8), constraint_flags(8), level_idc(8)
+  const readBit = (): number => {
+    const byteIdx = bitPos >>> 3;
+    if (byteIdx >= rbsp.length) return 0;
+    const bit = (rbsp[byteIdx] >>> (7 - (bitPos & 7))) & 1;
+    bitPos++;
+    return bit;
+  };
+  const readUE = (): number => {
+    let zeros = 0;
+    while (bitPos < rbsp.length * 8 && readBit() === 0 && zeros < 32) {
+      zeros++;
+    }
+    if (zeros === 0) return 0;
+    let suffix = 0;
+    for (let i = 0; i < zeros; i++) {
+      suffix = (suffix << 1) | readBit();
+    }
+    return (1 << zeros) - 1 + suffix;
+  };
+
+  readUE(); // seq_parameter_set_id
+  const chromaFormatIdc = readUE();
+  if (chromaFormatIdc === 3) {
+    readBit(); // separate_colour_plane_flag
+  }
+  const bitDepthLumaMinus8 = readUE();
+  const bitDepthChromaMinus8 = readUE();
+
+  return {
+    chromaFormatIdc: chromaFormatIdc <= 3 ? chromaFormatIdc : 1,
+    bitDepthLumaMinus8: bitDepthLumaMinus8 <= 6 ? bitDepthLumaMinus8 : 0,
+    bitDepthChromaMinus8: bitDepthChromaMinus8 <= 6 ? bitDepthChromaMinus8 : 0,
+  };
+}
+
 function buildAvcCBox(spsList: Uint8Array[], ppsList: Uint8Array[]): Uint8Array {
   const sps0 = spsList[0];
   const profileIdc = sps0 && sps0.byteLength > 1 ? sps0[1] : 0x64;
@@ -216,6 +274,23 @@ function buildAvcCBox(spsList: Uint8Array[], ppsList: Uint8Array[]): Uint8Array 
   parts.push(new Uint8Array([ppsList.length & 0xff]));
   for (const pps of ppsList) {
     parts.push(u16(pps.byteLength), pps);
+  }
+
+  // ISO/IEC 14496-15 §5.3.3.1.2: High profile records include chroma & bit-depth fields
+  if (
+    sps0 &&
+    (profileIdc === 100 || profileIdc === 110 || profileIdc === 122 || profileIdc === 144)
+  ) {
+    const { chromaFormatIdc, bitDepthLumaMinus8, bitDepthChromaMinus8 } =
+      parseAvcSpsHighProfileFields(sps0);
+    parts.push(
+      new Uint8Array([
+        0xfc | (chromaFormatIdc & 0x03),
+        0xf8 | (bitDepthLumaMinus8 & 0x07),
+        0xf8 | (bitDepthChromaMinus8 & 0x07),
+        0x00, // numOfSequenceParameterSetExt = 0
+      ])
+    );
   }
 
   return box('avcC', ...parts);
@@ -794,8 +869,8 @@ export function muxToMp4(input: MuxMp4Input): MuxMp4Output {
   const useLargeMdat = mdatPayloadSize + 8 > 0xffffffff;
   const mdatHeaderSize = useLargeMdat ? 16 : 8;
 
-  // Estimate if chunk offsets can exceed 32-bit unsigned max
-  const useCo64 = mdatPayloadSize + 16 * 1024 * 1024 > 0xffffffff;
+  // Use 64-bit co64 once chunk offsets can exceed signed 32-bit max (2 GiB) for broadest player compatibility
+  const useCo64 = mdatPayloadSize + 16 * 1024 * 1024 > 0x7fffffff;
 
   // Pass 1: build moov with offset=0 to measure exact moov byteLength
   const buildMoov = (mdatDataStart: number): Uint8Array => {
@@ -1488,7 +1563,7 @@ export class StreamingMp4Muxer {
         maxChunkOffset = this.audioChunks[i].fileOffset;
       }
     }
-    const useCo64 = maxChunkOffset > 0xffffffff;
+    const useCo64 = maxChunkOffset > 0x7fffffff;
 
     const trakBoxes: Uint8Array[] = [];
     let nextTrackId = 1;
