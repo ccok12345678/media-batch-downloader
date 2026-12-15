@@ -16,6 +16,8 @@ import {
 } from './mp4-muxer';
 import { isAdtsBuffer, isMpegTsBuffer, TsDemuxer } from './ts-demuxer';
 import type { DemuxResult } from './hls-types';
+import { isWebmBuffer, parseWebmInit, WebmDemuxer } from '../webm/webm-demuxer';
+import { StreamingWebmMuxer } from '../webm/webm-muxer';
 
 export type HlsFetchFn = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -41,8 +43,10 @@ export interface HlsProbeResult {
   isEncrypted?: boolean;
   hasDrm: boolean;
   drmReason?: string;
-  /** Non-DRM reason this stream cannot be downloaded (live DASH, WebM-only DASH, …) */
+  /** Non-DRM reason this stream cannot be downloaded (live DASH, unsupported container, …) */
   unsupportedReason?: string;
+  /** Default output container format ('mp4' or 'webm') */
+  outputContainer?: 'mp4' | 'webm';
 }
 
 export interface HlsDownloadOptions {
@@ -81,7 +85,7 @@ export interface HlsDownloadResult {
 }
 
 export interface HlsStreamDownloadOptions extends HlsDownloadOptions {
-  /** Seekable disk/OPFS/memory sink that receives streamed MP4 bytes incrementally */
+  /** Seekable disk/OPFS/memory sink that receives streamed MP4/WebM bytes incrementally */
   sink: SeekableByteSink;
   /**
    * Called once playlists are resolved, before any init/media segment is fetched,
@@ -101,6 +105,7 @@ export interface HlsStreamDownloadResult {
   skippedSegments?: number;
   isEncrypted: boolean;
   hasSeparateAudio: boolean;
+  outputContainer?: 'mp4' | 'webm';
 }
 
 const DEFAULT_SEGMENT_CONCURRENCY = 6;
@@ -116,6 +121,9 @@ export function defaultFetcher(url: string, init?: RequestInit): Promise<Respons
 
 function buildRangeHeader(byteRange?: HlsByteRange): HeadersInit | undefined {
   if (!byteRange) return undefined;
+  if (!Number.isFinite(byteRange.length)) {
+    return { Range: `bytes=${byteRange.offset}-` };
+  }
   const end = byteRange.offset + byteRange.length - 1;
   return { Range: `bytes=${byteRange.offset}-${end}` };
 }
@@ -791,6 +799,7 @@ export interface ResolvedHlsPlaylists {
   videoPlaylist: ParsedMediaPlaylist;
   audioPlaylist?: ParsedMediaPlaylist;
   selectedVariant?: HlsVariant;
+  outputContainer?: 'mp4' | 'webm';
 }
 
 export function collectSegmentHosts(playlists: Array<ParsedMediaPlaylist | undefined>): string[] {
@@ -1038,9 +1047,49 @@ export async function downloadAndMuxHlsToSink(
   return muxResolvedPlaylistsToSink(resolved, options);
 }
 
+class WebmTrackStreamDemuxer {
+  private readonly demuxer = new WebmDemuxer({ zeroCopySubarray: true });
+  private activeMapKey = '';
+  private hasAnyNonEmptySegment = false;
+
+  constructor(private readonly initMapCache: Map<string, Uint8Array>) {}
+
+  demuxSegment(seg: HlsSegment, segIndex: number, raw: Uint8Array) {
+    if (raw.byteLength === 0) return null;
+    this.hasAnyNonEmptySegment = true;
+
+    if (seg.discontinuity && segIndex > 0) {
+      this.demuxer.markDiscontinuity();
+    }
+    if (seg.map) {
+      const mapKey = buildMapKey(seg.map);
+      if (mapKey !== this.activeMapKey) {
+        const initBytes = this.initMapCache.get(mapKey);
+        if (initBytes) {
+          this.demuxer.parseInitSegment(initBytes);
+        }
+        this.activeMapKey = mapKey;
+      }
+    } else if (this.activeMapKey === '' && !isWebmBuffer(raw)) {
+      throw new Error('不支援的 WebM 分片封裝格式（預期 EBML / Cluster）');
+    }
+
+    this.demuxer.pushSegment(raw);
+    return this.demuxer.drain();
+  }
+
+  markDiscontinuity(): void {
+    this.demuxer.markDiscontinuity();
+  }
+
+  hasReceivedData(): boolean {
+    return this.hasAnyNonEmptySegment;
+  }
+}
+
 /**
- * Streams already-resolved media playlists (HLS, or DASH representations mapped
- * to the same segment model) through the demux → streaming MP4 mux pipeline.
+ * Streams already-resolved media playlists (HLS, or DASH MP4/WebM representations
+ * mapped to the same segment model) through the demux → streaming mux pipeline.
  */
 export async function muxResolvedPlaylistsToSink(
   resolved: ResolvedHlsPlaylists,
@@ -1057,6 +1106,7 @@ export async function muxResolvedPlaylistsToSink(
     options.onProgress?.(p);
   };
   const { videoPlaylist, audioPlaylist, selectedVariant } = resolved;
+  const outputContainer: 'mp4' | 'webm' = resolved.outputContainer === 'webm' ? 'webm' : 'mp4';
 
   if (options.onSegmentHosts) {
     await options.onSegmentHosts(collectSegmentHosts([videoPlaylist, audioPlaylist]));
@@ -1093,6 +1143,123 @@ export async function muxResolvedPlaylistsToSink(
       })
     : null;
 
+  const keyCache = new AesKeyCache();
+  const schedule = buildInterleavedSegmentSchedule(videoPlaylist, audioPlaylist);
+  const missingBudget = createMissingSegmentBudget(totalSegments, options.maxSkippedSegments);
+  const videoRefresher = createPlaylistRefresher(videoPlaylist, fetcher);
+  const audioRefresher = audioPlaylist ? createPlaylistRefresher(audioPlaylist, fetcher) : undefined;
+  let hasSeparateAudio = false;
+
+  if (outputContainer === 'webm') {
+    const videoDemuxer = new WebmTrackStreamDemuxer(videoMaps.initMapCache);
+    const audioDemuxer = audioMaps ? new WebmTrackStreamDemuxer(audioMaps.initMapCache) : null;
+
+    // Pre-register track metadata from init segments so Tracks header includes all tracks up front
+    const initVideoTracks = [];
+    const initAudioTracks = [];
+    for (const initBytes of videoMaps.initMapCache.values()) {
+      const parsed = parseWebmInit(initBytes);
+      for (const t of parsed.tracks) {
+        if (t.kind === 'video') initVideoTracks.push(t);
+        else if (t.kind === 'audio' && !audioPlaylist) initAudioTracks.push(t);
+      }
+    }
+    if (audioMaps) {
+      for (const initBytes of audioMaps.initMapCache.values()) {
+        const parsed = parseWebmInit(initBytes);
+        for (const t of parsed.tracks) {
+          if (t.kind === 'audio') initAudioTracks.push(t);
+        }
+      }
+    }
+
+    const expectVideo = Boolean(audioPlaylist) || initVideoTracks.length > 0;
+    const expectAudio = Boolean(audioPlaylist) || initAudioTracks.length > 0;
+    const webmMuxer = new StreamingWebmMuxer(options.sink, { expectVideo, expectAudio });
+    if (selectedVariant) {
+      webmMuxer.setFallbackVideoDimensions(selectedVariant.width, selectedVariant.height);
+    }
+    if (initVideoTracks[0]) webmMuxer.registerVideoTrack(initVideoTracks[0]);
+    if (initAudioTracks[0]) webmMuxer.registerAudioTrack(initAudioTracks[0]);
+
+    await streamSegmentsInOrder({
+      jobs: schedule,
+      concurrency,
+      maxReorderBufferBytes,
+      signal: options.signal,
+      waitIfPaused: options.waitIfPaused,
+      fetchJob: (job, segSignal) =>
+        fetchAndDecryptSegment({
+          seg: job.seg,
+          fetcher,
+          maxRetries,
+          signal: segSignal,
+          keyCache,
+          refreshPlaylist: job.kind === 'video' ? videoRefresher : audioRefresher,
+          missingBudget,
+        }),
+      onJobDownloaded: reportSegmentDone,
+      onJobReadyInOrder: async (job, raw) => {
+        if (raw === null) {
+          if (job.kind === 'video') {
+            videoDemuxer.markDiscontinuity();
+          } else {
+            audioDemuxer?.markDiscontinuity();
+          }
+          return;
+        }
+        if (job.kind === 'video') {
+          const drained = videoDemuxer.demuxSegment(job.seg, job.segIndex, raw);
+          if (!drained) return;
+          // Register both track infos before appending blocks so single-file muxed WebM writes both tracks in header
+          if (drained.video) webmMuxer.registerVideoTrack(drained.video.info);
+          if (!audioPlaylist && drained.audio) webmMuxer.registerAudioTrack(drained.audio.info);
+          if (drained.video) {
+            await webmMuxer.appendVideoTrack(drained.video);
+          }
+          if (!audioPlaylist && drained.audio) {
+            await webmMuxer.appendAudioTrack(drained.audio);
+          }
+        } else if (audioDemuxer) {
+          const drained = audioDemuxer.demuxSegment(job.seg, job.segIndex, raw);
+          if (drained?.audio) {
+            hasSeparateAudio = true;
+            await webmMuxer.appendAudioTrack(drained.audio);
+          }
+        }
+      },
+    });
+
+    if (!videoDemuxer.hasReceivedData() && (!audioDemuxer || !audioDemuxer.hasReceivedData())) {
+      throw new Error('下載的所有分片皆為空資料');
+    }
+
+    emitProgress({
+      phase: 'muxing',
+      completedSegments: totalSegments,
+      totalSegments,
+      bytesReceived: getBytesReceived(),
+      speedBps: 0,
+      percent: 95,
+      detail: '正在寫入 WebM 索引並完成封裝…',
+    });
+
+    const finalized = await webmMuxer.finalize();
+
+    return {
+      totalBytes: finalized.totalBytes,
+      durationSec: finalized.durationSec,
+      width: finalized.width,
+      height: finalized.height,
+      selectedVariant,
+      segmentCount: totalSegments,
+      skippedSegments: missingBudget.skippedCount > 0 ? missingBudget.skippedCount : undefined,
+      isEncrypted: videoPlaylist.isEncrypted || Boolean(audioPlaylist?.isEncrypted),
+      hasSeparateAudio,
+      outputContainer: 'webm',
+    };
+  }
+
   const videoDemuxer = new TrackStreamDemuxer(
     videoMaps.initMapCache,
     videoMaps.hasExplicitMaps,
@@ -1106,13 +1273,6 @@ export async function muxResolvedPlaylistsToSink(
   if (selectedVariant) {
     muxer.setFallbackVideoDimensions(selectedVariant.width, selectedVariant.height);
   }
-
-  const keyCache = new AesKeyCache();
-  const schedule = buildInterleavedSegmentSchedule(videoPlaylist, audioPlaylist);
-  const missingBudget = createMissingSegmentBudget(totalSegments, options.maxSkippedSegments);
-  const videoRefresher = createPlaylistRefresher(videoPlaylist, fetcher);
-  const audioRefresher = audioPlaylist ? createPlaylistRefresher(audioPlaylist, fetcher) : undefined;
-  let hasSeparateAudio = false;
 
   await streamSegmentsInOrder({
     jobs: schedule,
@@ -1185,6 +1345,7 @@ export async function muxResolvedPlaylistsToSink(
     skippedSegments: missingBudget.skippedCount > 0 ? missingBudget.skippedCount : undefined,
     isEncrypted: videoPlaylist.isEncrypted || Boolean(audioPlaylist?.isEncrypted),
     hasSeparateAudio,
+    outputContainer: 'mp4',
   };
 }
 

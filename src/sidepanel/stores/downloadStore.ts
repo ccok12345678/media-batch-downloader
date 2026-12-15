@@ -4,7 +4,7 @@ import type { ConflictAction, DownloadQueueState, DownloadTask } from '@/shared/
 import { STORAGE_KEYS } from '@/shared/storage';
 import { downloadAndMuxHlsToSink, type HlsDownloadPhase } from '@/shared/hls/hls-downloader';
 import { downloadAndMuxDashToSink } from '@/shared/dash/dash-downloader';
-import { MemorySeekableSink } from '@/shared/hls/mp4-muxer';
+import { MemorySeekableSink, type SeekableByteSink } from '@/shared/hls/mp4-muxer';
 import {
   cleanupStaleOpfsTempFiles,
   isOpfsSupported,
@@ -26,6 +26,7 @@ interface LiveProgressSample {
 export interface HlsUiTask extends DownloadTask {
   isHls: true;
   streamType?: 'hls' | 'dash';
+  outputContainer?: 'mp4' | 'webm';
   hlsPhase?: HlsDownloadPhase;
   hlsDetail?: string;
   hlsPercent?: number;
@@ -50,10 +51,24 @@ export interface EnqueueHlsInput {
   conflictAction: ConflictAction;
   sourceTabId?: number;
   streamType?: 'hls' | 'dash';
+  outputContainer?: 'mp4' | 'webm';
   hlsReferer?: string;
   variantUri?: string;
   saveAs?: boolean;
   localDirHandle?: FileSystemDirectoryHandle | null;
+}
+
+function applyOutputContainerExt(relativePath: string, container: 'mp4' | 'webm'): string {
+  const trimmed = relativePath.trim();
+  if (!trimmed) return `video.${container}`;
+  if (container === 'webm') {
+    if (/\.webm$/i.test(trimmed)) return trimmed;
+    if (/\.mp4$/i.test(trimmed)) return trimmed.replace(/\.mp4$/i, '.webm');
+    return /\.[a-z0-9]{1,8}$/i.test(trimmed) ? trimmed : `${trimmed}.webm`;
+  }
+  if (/\.mp4$/i.test(trimmed)) return trimmed;
+  if (/\.webm$/i.test(trimmed)) return trimmed.replace(/\.webm$/i, '.mp4');
+  return /\.[a-z0-9]{1,8}$/i.test(trimmed) ? trimmed : `${trimmed}.mp4`;
 }
 
 interface HlsRuntimeController {
@@ -427,9 +442,15 @@ export const useDownloadStore = defineStore('downloads', () => {
 
     let refererRuleInstalled = false;
     const installedRuleDomains = new Set<string>();
-    let localTarget: LocalWritableTarget | null = null;
-    let opfsTemp: OpfsTempWritableHandle | null = null;
-    let memoryFallbackSink: MemorySeekableSink | null = null;
+    const sinkState: {
+      localTarget: LocalWritableTarget | null;
+      opfsTemp: OpfsTempWritableHandle | null;
+      memoryFallbackSink: MemorySeekableSink | null;
+    } = {
+      localTarget: null,
+      opfsTemp: null,
+      memoryFallbackSink: null,
+    };
 
     const ensureRefererRuleFor = async (urlsOrHosts: Array<string | undefined>): Promise<void> => {
       if (!task.hlsReferer) return;
@@ -456,29 +477,37 @@ export const useDownloadStore = defineStore('downloads', () => {
     try {
       await ensureRefererRuleFor([task.url, isDash ? undefined : task.variantUri]);
 
-      if (ctrl.localDirHandle) {
-        localTarget = await openLocalDirectoryWritable(
-          ctrl.localDirHandle,
-          task.targetRelativePath,
-          'mp4'
-        );
-      } else if (isOpfsSupported()) {
-        try {
-          opfsTemp = await openOpfsTempWritable(isDash ? 'dash' : 'hls');
-        } catch (opfsErr) {
-          console.warn('[downloadStore] Failed to open OPFS temp file, falling back to memory sink:', opfsErr);
-          memoryFallbackSink = new MemorySeekableSink();
-        }
-      } else {
-        memoryFallbackSink = new MemorySeekableSink();
-      }
+      const prepareSink = async (container: 'mp4' | 'webm'): Promise<SeekableByteSink> => {
+        task.outputContainer = container;
+        task.targetRelativePath = applyOutputContainerExt(task.targetRelativePath, container);
 
-      const activeSink = localTarget?.sink ?? opfsTemp?.sink ?? memoryFallbackSink!;
+        if (ctrl.localDirHandle) {
+          sinkState.localTarget = await openLocalDirectoryWritable(
+            ctrl.localDirHandle,
+            task.targetRelativePath,
+            container
+          );
+          return sinkState.localTarget.sink;
+        }
+        if (isOpfsSupported()) {
+          try {
+            sinkState.opfsTemp = await openOpfsTempWritable(isDash ? 'dash' : 'hls', container);
+            return sinkState.opfsTemp.sink;
+          } catch (opfsErr) {
+            console.warn(
+              '[downloadStore] Failed to open OPFS temp file, falling back to memory sink:',
+              opfsErr
+            );
+          }
+        }
+        sinkState.memoryFallbackSink = new MemorySeekableSink();
+        return sinkState.memoryFallbackSink;
+      };
+
       const sharedStreamOpts = {
         concurrency: Math.max(3, Math.min(8, concurrency.value * 2)),
         signal: abort.signal,
         waitIfPaused,
-        sink: activeSink,
         onSegmentHosts: (hosts: string[]) => ensureRefererRuleFor(hosts),
         onProgress: (p: {
           phase: HlsDownloadPhase;
@@ -503,44 +532,51 @@ export const useDownloadStore = defineStore('downloads', () => {
         ? await downloadAndMuxDashToSink({
             manifestUrl: task.url,
             videoRepresentationId: task.variantUri,
+            createSink: prepareSink,
             ...sharedStreamOpts,
           })
         : await downloadAndMuxHlsToSink({
             playlistUrl: task.url,
             variantUri: task.variantUri,
+            sink: await prepareSink('mp4'),
             ...sharedStreamOpts,
           });
 
       if (abort.signal.aborted) {
-        if (localTarget) {
-          await localTarget.cleanupOnAbort();
-          localTarget = null;
+        if (sinkState.localTarget) {
+          await sinkState.localTarget.cleanupOnAbort();
+          sinkState.localTarget = null;
         }
-        if (opfsTemp) {
-          await opfsTemp.dispose();
-          opfsTemp = null;
+        if (sinkState.opfsTemp) {
+          await sinkState.opfsTemp.dispose();
+          sinkState.opfsTemp = null;
         }
-        if (memoryFallbackSink) {
-          await memoryFallbackSink.abort();
-          memoryFallbackSink = null;
+        if (sinkState.memoryFallbackSink) {
+          await sinkState.memoryFallbackSink.abort();
+          sinkState.memoryFallbackSink = null;
         }
         task.status = 'cancelled';
         task.hlsDetail = '已取消';
         return;
       }
 
+      const resolvedContainer: 'mp4' | 'webm' =
+        result.outputContainer ?? task.outputContainer ?? 'mp4';
+      task.outputContainer = resolvedContainer;
+      task.targetRelativePath = applyOutputContainerExt(task.targetRelativePath, resolvedContainer);
+
       task.hlsPhase = 'saving';
       task.hlsPercent = 98;
-      task.hlsDetail = '正在儲存 MP4 檔案…';
+      task.hlsDetail = resolvedContainer === 'webm' ? '正在儲存 WebM 檔案…' : '正在儲存 MP4 檔案…';
       task.totalBytes = result.totalBytes;
 
-      if (localTarget) {
-        task.localFsWrittenPath = localTarget.finalPath;
+      if (sinkState.localTarget) {
+        task.localFsWrittenPath = sinkState.localTarget.finalPath;
         task.bytesReceived = result.totalBytes;
         task.totalBytes = result.totalBytes;
-        localTarget = null;
-      } else if (opfsTemp) {
-        const tempHandle = opfsTemp;
+        sinkState.localTarget = null;
+      } else if (sinkState.opfsTemp) {
+        const tempHandle = sinkState.opfsTemp;
         const file = await tempHandle.getFile();
         const blobUrl = URL.createObjectURL(file);
         try {
@@ -551,17 +587,19 @@ export const useDownloadStore = defineStore('downloads', () => {
             saveAs: Boolean(task.saveAs),
           });
           task.chromeDownloadId = downloadId;
-          opfsTemp = null; // Ownership transferred to pendingBlobDownloads cleanup
+          sinkState.opfsTemp = null; // Ownership transferred to pendingBlobDownloads cleanup
           await registerPendingBlobDownload(downloadId, blobUrl, () => tempHandle.dispose());
         } catch (dlErr) {
           URL.revokeObjectURL(blobUrl);
           throw dlErr;
         }
         task.bytesReceived = result.totalBytes;
-      } else if (memoryFallbackSink) {
-        const blob = memoryFallbackSink.toBlob();
-        await memoryFallbackSink.abort();
-        memoryFallbackSink = null;
+      } else if (sinkState.memoryFallbackSink) {
+        const blob = sinkState.memoryFallbackSink.toBlob(
+          resolvedContainer === 'webm' ? 'video/webm' : 'video/mp4'
+        );
+        await sinkState.memoryFallbackSink.abort();
+        sinkState.memoryFallbackSink = null;
         const blobUrl = URL.createObjectURL(blob);
         try {
           const downloadId = await chrome.downloads.download({
@@ -586,14 +624,14 @@ export const useDownloadStore = defineStore('downloads', () => {
       task.hlsDetail = `已完成合併（${result.segmentCount} 分片${result.isEncrypted ? ' · AES-128' : ''}${skippedNote}）`;
       task.completedAt = Date.now();
     } catch (err) {
-      if (localTarget) {
-        await localTarget.cleanupOnAbort().catch(() => {});
+      if (sinkState.localTarget) {
+        await sinkState.localTarget.cleanupOnAbort().catch(() => {});
       }
-      if (opfsTemp) {
-        await opfsTemp.dispose().catch(() => {});
+      if (sinkState.opfsTemp) {
+        await sinkState.opfsTemp.dispose().catch(() => {});
       }
-      if (memoryFallbackSink) {
-        await memoryFallbackSink.abort().catch(() => {});
+      if (sinkState.memoryFallbackSink) {
+        await sinkState.memoryFallbackSink.abort().catch(() => {});
       }
 
       if (abort.signal.aborted || (err as { name?: string })?.name === 'AbortError') {
@@ -622,6 +660,7 @@ export const useDownloadStore = defineStore('downloads', () => {
 
   function enqueueHlsDownload(input: EnqueueHlsInput): HlsUiTask {
     const streamType = input.streamType ?? 'hls';
+    const outputContainer = input.outputContainer ?? 'mp4';
     const prefix = streamType === 'dash' ? 'dash' : 'hls';
     const batchId = `${prefix}_batch_${Date.now()}`;
     const taskId = `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -631,7 +670,7 @@ export const useDownloadStore = defineStore('downloads', () => {
       mediaId: input.mediaId,
       url: input.url,
       sourceTabId: input.sourceTabId,
-      targetRelativePath: input.targetRelativePath,
+      targetRelativePath: applyOutputContainerExt(input.targetRelativePath, outputContainer),
       conflictAction: input.conflictAction,
       status: 'queued',
       bytesReceived: 0,
@@ -640,6 +679,7 @@ export const useDownloadStore = defineStore('downloads', () => {
       createdAt: Date.now(),
       isHls: true,
       streamType,
+      outputContainer,
       hlsPhase: 'probing',
       hlsPercent: 0,
       hlsDetail: '等待開始…',

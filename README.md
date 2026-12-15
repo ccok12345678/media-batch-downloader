@@ -174,5 +174,5 @@ downloader-extension/
 ## 已知限制
 
 - 受瀏覽器安全政策限制，無法掃描 `chrome://`、`chrome-extension://`、`about:`、`edge://` 及 Chrome Web Store 頁面。
-- 支援無 DRM 保護之 HLS（`.m3u8`，含 MPEG-TS / fMP4 / AES-128）與 MPEG-DASH（`.mpd`，含 fMP4 `SegmentTemplate` / `SegmentList` / `SegmentBase + sidx` 與音視訊分離合併）；DRM 加密串流、即時直播串流、僅提供 WebM 的 DASH 串流以及未偵測到清單的 `blob:` 來源無法下載，介面會明確提示。
+- 支援無 DRM 保護之 HLS（`.m3u8`，含 MPEG-TS / fMP4 / AES-128）與 MPEG-DASH（`.mpd`，含 fMP4 `SegmentTemplate` / `SegmentList` / `SegmentBase + sidx` 輸出 MP4，以及 WebM `VP8` / `VP9` / `AV1` + `Opus` / `Vorbis` 含 `SegmentBase + Cues` 輸出 WebM，均支援音視訊分離合併）；DRM 加密串流、即時直播串流以及未偵測到清單的 `blob:` 來源無法下載，介面會明確提示。
 - 標準下載模式受 Chrome `downloads` API 沙箱規範，僅支援寫入瀏覽器預設下載目錄下的相對子資料夾；如需儲存至電腦任意位置，請切換至進階本機資料夾模式。

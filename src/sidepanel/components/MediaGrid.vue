@@ -101,9 +101,27 @@ function isStreamItem(item: MediaItem): boolean {
   return getStreamKind(item) !== null;
 }
 
+function resolvedStreamExt(item: MediaItem): 'mp4' | 'webm' {
+  if (getStreamKind(item) !== 'dash') return 'mp4';
+  const probed = mediaStore.hlsProbeMap[item.id]?.result;
+  if (!probed) return 'mp4';
+  const chosen = mediaStore.selectedHlsVariant[item.id];
+  if (chosen) {
+    const matched = probed.variants.find((v) => v.uri === chosen);
+    if (matched?.container) return matched.container;
+  }
+  return probed.outputContainer ?? 'mp4';
+}
+
 function streamBadgeLabel(item: MediaItem): string {
   const kind = getStreamKind(item);
-  if (kind === 'dash') return 'DASH→MP4';
+  if (kind === 'dash') {
+    const probed = mediaStore.hlsProbeMap[item.id]?.result;
+    if (probed) {
+      return resolvedStreamExt(item) === 'webm' ? 'DASH→WEBM' : 'DASH→MP4';
+    }
+    return 'DASH';
+  }
   if (kind === 'hls') return 'HLS→MP4';
   return item.ext || item.type;
 }
@@ -509,7 +527,7 @@ function selectVariantAndDownload(item: MediaItem, variantUri?: string): void {
               <span>{{ streamProtocolName(qualityDialogItem) }} 畫質與串流資訊</span>
             </h3>
             <p class="text-[10px] font-mono text-ink-muted truncate mt-0.5" :title="qualityDialogItem.url">
-              {{ qualityDialogItem.originalFilename }}.mp4
+              {{ qualityDialogItem.originalFilename }}.{{ resolvedStreamExt(qualityDialogItem) }}
             </p>
           </div>
           <button

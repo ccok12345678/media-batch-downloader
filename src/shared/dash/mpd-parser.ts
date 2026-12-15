@@ -253,11 +253,14 @@ export function fillSegmentTemplate(
   );
 }
 
+export type DashContainerFormat = 'mp4' | 'webm';
+
 export function formatDashVariantLabel(
   width: number | undefined,
   height: number | undefined,
   bandwidth: number,
-  codecs?: string
+  codecs?: string,
+  container?: DashContainerFormat
 ): string {
   const parts: string[] = [];
   if (height && height > 0) parts.push(`${height}p`);
@@ -271,6 +274,7 @@ export function formatDashVariantLabel(
   }
   const codec = codecs?.split(',')[0]?.split('.')[0]?.trim();
   if (codec) parts.push(codec);
+  if (container === 'webm') parts.push('WebM');
   return parts.join(' · ') || '預設畫質';
 }
 
@@ -319,6 +323,7 @@ export type DashSegmentAddressing =
 export interface DashRepresentation {
   id: string;
   kind: DashTrackKind;
+  container: DashContainerFormat;
   bandwidth: number;
   width?: number;
   height?: number;
@@ -358,12 +363,34 @@ export interface ParsedMpd {
   audioRepresentations: DashRepresentation[];
   hasDrm: boolean;
   drmReason?: string;
-  /** Set when the manifest only contains formats this downloader cannot remux (e.g. WebM) */
+  /** Set when the manifest only contains formats this downloader cannot remux */
   unsupportedReason?: string;
 }
 
-const VIDEO_CODEC_PREFIXES = ['avc1', 'avc3', 'hvc1', 'hev1', 'av01', 'vp09', 'vp08', 'dvh1', 'dvhe'];
-const AUDIO_CODEC_PREFIXES = ['mp4a', 'ac-3', 'ec-3', 'opus', 'flac', 'ac-4', 'dtsc', 'dtse'];
+const VIDEO_CODEC_PREFIXES = [
+  'avc1',
+  'avc3',
+  'hvc1',
+  'hev1',
+  'av01',
+  'vp09',
+  'vp08',
+  'vp9',
+  'vp8',
+  'dvh1',
+  'dvhe',
+];
+const AUDIO_CODEC_PREFIXES = [
+  'mp4a',
+  'ac-3',
+  'ec-3',
+  'opus',
+  'vorbis',
+  'flac',
+  'ac-4',
+  'dtsc',
+  'dtse',
+];
 
 function classifyKind(
   contentType?: string,
@@ -385,9 +412,19 @@ function classifyKind(
   return 'other';
 }
 
-function isMp4Container(mimeType?: string): boolean {
-  if (!mimeType) return true; // assume ISO-BMFF when unspecified (overwhelmingly common)
-  return /mp4/i.test(mimeType);
+function detectContainerFormat(
+  mimeType?: string,
+  codecs?: string
+): DashContainerFormat | 'unsupported' {
+  if (mimeType) {
+    if (/mp4/i.test(mimeType)) return 'mp4';
+    if (/webm|matroska/i.test(mimeType)) return 'webm';
+    return 'unsupported';
+  }
+  if (codecs && /\b(vp8|vorbis)\b/i.test(codecs)) {
+    return 'webm';
+  }
+  return 'mp4'; // assume ISO-BMFF when unspecified
 }
 
 function parseTimeline(node: XmlNode | undefined): DashTimelineEntry[] | undefined {
@@ -489,7 +526,9 @@ function sortVideoReps(reps: DashRepresentation[]): DashRepresentation[] {
     const areaA = (a.width ?? 0) * (a.height ?? 0);
     const areaB = (b.width ?? 0) * (b.height ?? 0);
     if (areaB !== areaA) return areaB - areaA;
-    return b.bandwidth - a.bandwidth;
+    if (b.bandwidth !== a.bandwidth) return b.bandwidth - a.bandwidth;
+    // Prefer MP4 over WebM only when resolution and bandwidth are identical
+    return Number(a.container === 'webm') - Number(b.container === 'webm');
   });
 }
 
@@ -537,7 +576,8 @@ export function parseMpd(text: string, manifestUrl: string): ParsedMpd {
         const codecs = rNode.attrs.codecs ?? asCodecs;
         const kind = classifyKind(rNode.attrs.contentType ?? asNode.attrs.contentType, mimeType, codecs);
         if (kind === 'other') continue;
-        if (!isMp4Container(mimeType)) {
+        const container = detectContainerFormat(mimeType, codecs);
+        if (container === 'unsupported') {
           unsupportedFormats++;
           continue;
         }
@@ -577,6 +617,7 @@ export function parseMpd(text: string, manifestUrl: string): ParsedMpd {
         reps.push({
           id,
           kind,
+          container,
           bandwidth,
           width,
           height,
@@ -586,8 +627,8 @@ export function parseMpd(text: string, manifestUrl: string): ParsedMpd {
           lang: asNode.attrs.lang,
           label:
             kind === 'video'
-              ? formatDashVariantLabel(width, height, bandwidth, codecs)
-              : formatDashVariantLabel(undefined, undefined, bandwidth, codecs),
+              ? formatDashVariantLabel(width, height, bandwidth, codecs, container)
+              : formatDashVariantLabel(undefined, undefined, bandwidth, codecs, container),
           hasDrm: asDrm || hasContentProtection(rNode),
           addressing,
         });
@@ -623,7 +664,7 @@ export function parseMpd(text: string, manifestUrl: string): ParsedMpd {
   if (supportedFormats === 0) {
     unsupportedReason =
       unsupportedFormats > 0
-        ? '此 DASH 串流僅提供 WebM 等非 MP4 封裝格式，暫不支援合併下載'
+        ? '此 DASH 串流僅提供目前不支援的封裝格式，暫不支援合併下載'
         : 'DASH 清單中沒有可下載的影音軌';
   }
 
