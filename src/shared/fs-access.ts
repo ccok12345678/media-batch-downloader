@@ -435,14 +435,17 @@ export interface OpfsTempWritableHandle {
   dispose: () => Promise<void>;
 }
 
-export async function openOpfsTempWritable(prefix = 'hls'): Promise<OpfsTempWritableHandle> {
+export async function openOpfsTempWritable(
+  prefix = 'hls',
+  ext: 'mp4' | 'webm' = 'mp4'
+): Promise<OpfsTempWritableHandle> {
   if (!isOpfsSupported()) {
     throw new Error('目前環境不支援 Origin Private File System (OPFS)');
   }
 
   const root = await navigator.storage.getDirectory();
   const dir = await root.getDirectoryHandle(OPFS_TEMP_DIR, { create: true });
-  const filename = `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.mp4`;
+  const filename = `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
 
   const releaseLock = await acquireOpfsLock(filename);
   let sink: BufferedFileWritableSink;

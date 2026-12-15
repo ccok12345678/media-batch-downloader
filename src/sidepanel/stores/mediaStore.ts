@@ -696,6 +696,18 @@ export const useMediaStore = defineStore('media', () => {
     return Boolean(getStreamType(item));
   }
 
+  function getStreamOutputContainer(item: MediaItem): 'mp4' | 'webm' {
+    if (getStreamType(item) !== 'dash') return 'mp4';
+    const probed = hlsProbeMap.value[item.id]?.result;
+    if (!probed) return 'mp4';
+    const chosenUri = selectedHlsVariant.value[item.id];
+    if (chosenUri) {
+      const matched = probed.variants.find((v) => v.uri === chosenUri);
+      if (matched?.container) return matched.container;
+    }
+    return probed.outputContainer ?? 'mp4';
+  }
+
   function setSelectedHlsVariant(itemId: string, variantUri: string): void {
     selectedHlsVariant.value = {
       ...selectedHlsVariant.value,
@@ -826,7 +838,7 @@ export const useMediaStore = defineStore('media', () => {
         const hasHls = newItems.some((i) => i.streamType === 'hls');
         const hasDash = newItems.some((i) => i.streamType === 'dash');
         const label = hasHls && hasDash ? 'HLS / DASH' : hasDash ? 'DASH' : 'HLS';
-        showToast('ok', `偵測到 ${newItems.length} 個新的 ${label} 串流（可直接合併下載為 MP4）`);
+        showToast('ok', `偵測到 ${newItems.length} 個新的 ${label} 串流（可直接合併下載）`);
       }
     };
     chrome.storage.onChanged.addListener(hlsStorageListener);
@@ -853,17 +865,19 @@ export const useMediaStore = defineStore('media', () => {
     );
     const targetPath = singlePlan.entries[0]?.targetRelativePath || `${item.originalFilename}.mp4`;
 
-    // Frontend HLS / DASH download + MP4 remux path
+    // Frontend HLS / DASH download + MP4/WebM remux path
     const streamType = getStreamType(item);
     if (streamType) {
+      const outputContainer = getStreamOutputContainer(item);
       const downloadStore = useDownloadStore();
-      downloadStore.enqueueHlsDownload({
+      const task = downloadStore.enqueueHlsDownload({
         mediaId: item.id,
         url: item.url,
         targetRelativePath: targetPath,
         conflictAction: locationConfig.value.conflictAction,
         sourceTabId: item.sourceTabIds[0],
         streamType,
+        outputContainer,
         hlsReferer: item.hlsReferer || item.primaryTabUrl,
         variantUri: selectedHlsVariant.value[item.id],
         saveAs,
@@ -873,7 +887,7 @@ export const useMediaStore = defineStore('media', () => {
         recentSubdirs.value = await recordRecentSubdir(locationConfig.value.subdir);
       }
       const label = streamType === 'dash' ? 'DASH' : 'HLS';
-      showToast('ok', `已排入 ${label} 合併下載：${singlePlan.entries[0]?.targetFilename || targetPath}（可在「進度」檢視）`);
+      showToast('ok', `已排入 ${label} 合併下載：${task.targetRelativePath}（可在「進度」檢視）`);
       return;
     }
 
@@ -963,6 +977,7 @@ export const useMediaStore = defineStore('media', () => {
               conflictAction: locationConfig.value.conflictAction,
               sourceTabId: item.sourceTabIds[0],
               streamType: getStreamType(item) ?? 'hls',
+              outputContainer: getStreamOutputContainer(item),
               hlsReferer: item.hlsReferer || item.primaryTabUrl,
               variantUri: selectedHlsVariant.value[item.id],
               localDirHandle: dirHandle,
@@ -1021,6 +1036,7 @@ export const useMediaStore = defineStore('media', () => {
             conflictAction: locationConfig.value.conflictAction,
             sourceTabId: item.sourceTabIds[0],
             streamType: getStreamType(item) ?? 'hls',
+            outputContainer: getStreamOutputContainer(item),
             hlsReferer: item.hlsReferer || item.primaryTabUrl,
             variantUri: selectedHlsVariant.value[item.id],
           }))
@@ -1048,7 +1064,7 @@ export const useMediaStore = defineStore('media', () => {
         hlsTargets.length > 0 && regularItems.length > 0
           ? `已排入 ${regularItems.length} 個檔案與 ${hlsTargets.length} 個 ${streamLabel} 合併任務`
           : hlsTargets.length > 0
-            ? `已排入 ${hlsTargets.length} 個 ${streamLabel} → MP4 合併下載任務`
+            ? `已排入 ${hlsTargets.length} 個 ${streamLabel} 合併下載任務`
             : `已排入 ${regularItems.length} 個下載項目`
       );
       return true;

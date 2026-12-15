@@ -47,6 +47,8 @@ export interface HlsVariant {
   codecs?: string;
   audioGroupId?: string;
   audioUri?: string;
+  /** Output container format for this variant (defaults to 'mp4') */
+  container?: 'mp4' | 'webm';
   label: string;
 }
 

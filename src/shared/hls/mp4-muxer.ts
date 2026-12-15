@@ -1004,8 +1004,8 @@ export class MemorySeekableSink implements SeekableByteSink {
     return parts;
   }
 
-  toBlob(): Blob {
-    return new Blob(this.toParts() as BlobPart[], { type: 'video/mp4' });
+  toBlob(mimeType = 'video/mp4'): Blob {
+    return new Blob(this.toParts() as BlobPart[], { type: mimeType });
   }
 
   toUint8Array(): Uint8Array {

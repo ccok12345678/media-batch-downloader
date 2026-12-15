@@ -307,7 +307,7 @@ describe('DASH MPD parser & sidx reader', () => {
     ]);
   });
 
-  it('detects DRM (ContentProtection), dynamic live streams, and WebM-only manifests', () => {
+  it('detects DRM (ContentProtection), dynamic live streams, WebM containers, and unsupported containers', () => {
     const drmMpd = `<MPD type="static" mediaPresentationDuration="PT10S">
       <Period>
         <AdaptationSet mimeType="video/mp4">
@@ -334,12 +334,25 @@ describe('DASH MPD parser & sidx reader', () => {
     const webmMpd = `<MPD type="static" mediaPresentationDuration="PT10S">
       <Period>
         <AdaptationSet mimeType="video/webm">
-          <Representation id="vp9" bandwidth="2000000" codecs="vp09.00.41.08"><BaseURL>v.webm</BaseURL></Representation>
+          <Representation id="vp9" bandwidth="2000000" width="1920" height="1080" codecs="vp09.00.41.08"><BaseURL>v.webm</BaseURL></Representation>
         </AdaptationSet>
       </Period>
     </MPD>`;
     const parsedWebm = parseMpd(webmMpd, 'https://example.com/webm.mpd');
-    expect(parsedWebm.unsupportedReason).toContain('WebM');
+    expect(parsedWebm.unsupportedReason).toBeUndefined();
+    expect(parsedWebm.videoRepresentations).toHaveLength(1);
+    expect(parsedWebm.videoRepresentations[0].container).toBe('webm');
+    expect(parsedWebm.videoRepresentations[0].label).toContain('WebM');
+
+    const unsupportedMpd = `<MPD type="static" mediaPresentationDuration="PT10S">
+      <Period>
+        <AdaptationSet mimeType="video/ogg">
+          <Representation id="theora" bandwidth="1500000"><BaseURL>v.ogv</BaseURL></Representation>
+        </AdaptationSet>
+      </Period>
+    </MPD>`;
+    const parsedUnsupported = parseMpd(unsupportedMpd, 'https://example.com/ogg.mpd');
+    expect(parsedUnsupported.unsupportedReason).toContain('不支援');
   });
 
   it('parses version 0 and version 1 sidx boxes (including leading styp box)', () => {
