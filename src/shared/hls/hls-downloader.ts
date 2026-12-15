@@ -41,6 +41,8 @@ export interface HlsProbeResult {
   isEncrypted?: boolean;
   hasDrm: boolean;
   drmReason?: string;
+  /** Non-DRM reason this stream cannot be downloaded (live DASH, WebM-only DASH, …) */
+  unsupportedReason?: string;
 }
 
 export interface HlsDownloadOptions {
@@ -55,6 +57,12 @@ export interface HlsDownloadOptions {
   maxRetries?: number;
   /** Soft cap on out-of-order segment bytes held in memory while waiting for head segment (default: 64 MiB) */
   maxReorderBufferBytes?: number;
+  /**
+   * Maximum number of permanently missing (HTTP 404/410) segments to tolerate and skip
+   * with a discontinuity marker before failing the download. Defaults to up to 5% (5–50)
+   * for streams with >= 4 segments, and 0 for tiny streams.
+   */
+  maxSkippedSegments?: number;
   signal?: AbortSignal;
   /** Optional pause gate checked before starting each segment */
   waitIfPaused?: () => Promise<void>;
@@ -67,6 +75,7 @@ export interface HlsDownloadResult {
   mp4: MuxMp4Output;
   selectedVariant?: HlsVariant;
   segmentCount: number;
+  skippedSegments?: number;
   isEncrypted: boolean;
   hasSeparateAudio: boolean;
 }
@@ -74,6 +83,12 @@ export interface HlsDownloadResult {
 export interface HlsStreamDownloadOptions extends HlsDownloadOptions {
   /** Seekable disk/OPFS/memory sink that receives streamed MP4 bytes incrementally */
   sink: SeekableByteSink;
+  /**
+   * Called once playlists are resolved, before any init/media segment is fetched,
+   * with every hostname segments will be requested from (e.g. to extend Referer rules
+   * to CDN hosts that differ from the manifest host).
+   */
+  onSegmentHosts?: (hosts: string[]) => Promise<void> | void;
 }
 
 export interface HlsStreamDownloadResult {
@@ -83,6 +98,7 @@ export interface HlsStreamDownloadResult {
   height?: number;
   selectedVariant?: HlsVariant;
   segmentCount: number;
+  skippedSegments?: number;
   isEncrypted: boolean;
   hasSeparateAudio: boolean;
 }
@@ -91,7 +107,7 @@ const DEFAULT_SEGMENT_CONCURRENCY = 6;
 const DEFAULT_MAX_RETRIES = 3;
 const DEFAULT_MAX_REORDER_BUFFER_BYTES = 64 * 1024 * 1024; // 64 MiB
 
-function defaultFetcher(url: string, init?: RequestInit): Promise<Response> {
+export function defaultFetcher(url: string, init?: RequestInit): Promise<Response> {
   return fetch(url, {
     credentials: 'include',
     ...init,
@@ -126,6 +142,30 @@ async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+class NonRetryableHttpError extends Error {
+  readonly status: number;
+  readonly url: string;
+
+  constructor(message: string, status: number, url: string) {
+    super(message);
+    this.name = 'NonRetryableHttpError';
+    this.status = status;
+    this.url = url;
+  }
+}
+
+function formatErrorUrl(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    const full = `${u.origin}${u.pathname}`;
+    if (full.length <= 96) return full;
+    const tail = u.pathname.slice(-40);
+    return `${u.origin}/…${tail}`;
+  } catch {
+    return rawUrl.length > 96 ? `${rawUrl.slice(0, 48)}…${rawUrl.slice(-40)}` : rawUrl;
+  }
+}
+
 async function fetchWithRetry(
   url: string,
   opts: {
@@ -133,9 +173,11 @@ async function fetchWithRetry(
     headers?: HeadersInit;
     signal?: AbortSignal;
     maxRetries: number;
+    context?: string;
   }
 ): Promise<Response> {
   let lastError: unknown;
+  const prefix = opts.context ? `${opts.context}：` : '';
   for (let attempt = 0; attempt <= opts.maxRetries; attempt++) {
     if (opts.signal?.aborted) {
       throw new DOMException('已取消下載', 'AbortError');
@@ -146,15 +188,21 @@ async function fetchWithRetry(
         signal: opts.signal,
       });
       if (!resp.ok) {
+        const failedUrl = resp.url && /^https?:\/\//i.test(resp.url) ? resp.url : url;
+        const statusLabel = `HTTP ${resp.status}${resp.statusText ? ` ${resp.statusText}` : ''}`;
+        const message = `${prefix}${statusLabel} (${formatErrorUrl(failedUrl)})`;
         if (resp.status >= 400 && resp.status < 500 && resp.status !== 429 && resp.status !== 408) {
-          throw new Error(`HTTP ${resp.status} ${resp.statusText || ''}`.trim());
+          throw new NonRetryableHttpError(message, resp.status, failedUrl);
         }
-        throw new Error(`HTTP ${resp.status}`);
+        throw new Error(message);
       }
       return resp;
     } catch (err) {
       if (opts.signal?.aborted || (err as { name?: string })?.name === 'AbortError') {
         throw new DOMException('已取消下載', 'AbortError');
+      }
+      if (err instanceof NonRetryableHttpError) {
+        throw err;
       }
       lastError = err;
       if (attempt < opts.maxRetries) {
@@ -165,23 +213,38 @@ async function fetchWithRetry(
   throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }
 
-async function fetchTextPlaylist(
+export async function fetchTextPlaylistWithUrl(
   url: string,
   fetcher: HlsFetchFn,
   signal?: AbortSignal,
-  maxRetries = DEFAULT_MAX_RETRIES
-): Promise<string> {
-  const resp = await fetchWithRetry(url, { fetcher, signal, maxRetries });
-  return resp.text();
+  maxRetries = DEFAULT_MAX_RETRIES,
+  context?: string
+): Promise<{ text: string; finalUrl: string }> {
+  const resp = await fetchWithRetry(url, { fetcher, signal, maxRetries, context });
+  const finalUrl = resp.url && /^https?:\/\//i.test(resp.url) ? resp.url : url;
+  const text = await resp.text();
+  return { text, finalUrl };
 }
 
-async function fetchBinary(
+export async function fetchTextPlaylist(
+  url: string,
+  fetcher: HlsFetchFn,
+  signal?: AbortSignal,
+  maxRetries = DEFAULT_MAX_RETRIES,
+  context?: string
+): Promise<string> {
+  const { text } = await fetchTextPlaylistWithUrl(url, fetcher, signal, maxRetries, context);
+  return text;
+}
+
+export async function fetchBinary(
   url: string,
   opts: {
     fetcher: HlsFetchFn;
     byteRange?: HlsByteRange;
     signal?: AbortSignal;
     maxRetries: number;
+    context?: string;
   }
 ): Promise<Uint8Array> {
   const resp = await fetchWithRetry(url, {
@@ -189,6 +252,7 @@ async function fetchBinary(
     headers: buildRangeHeader(opts.byteRange),
     signal: opts.signal,
     maxRetries: opts.maxRetries,
+    context: opts.context,
   });
   const buf = await resp.arrayBuffer();
   return new Uint8Array(buf);
@@ -202,12 +266,18 @@ export async function probeHlsPlaylist(
   options?: { signal?: AbortSignal; fetcher?: HlsFetchFn }
 ): Promise<HlsProbeResult> {
   const fetcher = options?.fetcher ?? defaultFetcher;
-  const text = await fetchTextPlaylist(playlistUrl, fetcher, options?.signal, 2);
-  const parsed = parseM3u8(text, playlistUrl);
+  const { text, finalUrl } = await fetchTextPlaylistWithUrl(
+    playlistUrl,
+    fetcher,
+    options?.signal,
+    2,
+    '播放清單'
+  );
+  const parsed = parseM3u8(text, finalUrl);
 
   if (parsed.kind === 'master') {
     return {
-      url: playlistUrl,
+      url: finalUrl,
       isMaster: true,
       variants: parsed.variants,
       hasDrm: parsed.hasDrm,
@@ -216,7 +286,7 @@ export async function probeHlsPlaylist(
   }
 
   return {
-    url: playlistUrl,
+    url: finalUrl,
     isMaster: false,
     variants: [],
     segmentCount: parsed.segments.length,
@@ -243,6 +313,7 @@ class AesKeyCache {
         fetcher: opts.fetcher,
         signal: opts.signal,
         maxRetries: opts.maxRetries,
+        context: '解密金鑰',
       });
       return importAes128Key(raw);
     })();
@@ -292,6 +363,7 @@ async function prefetchInitMaps(params: {
       byteRange: mapInfo.byteRange,
       signal,
       maxRetries,
+      context: '初始化分片',
     });
     initMapCache.set(mapKey, bytes);
   }
@@ -362,6 +434,11 @@ class TrackStreamDemuxer {
     return null;
   }
 
+  markDiscontinuity(): void {
+    this.fmp4Demuxer?.markDiscontinuity();
+    this.tsDemuxer?.markDiscontinuity();
+  }
+
   hasReceivedData(): boolean {
     return this.hasAnyNonEmptySegment;
   }
@@ -387,9 +464,9 @@ async function streamSegmentsInOrder<T>(params: {
   maxReorderBufferBytes: number;
   signal?: AbortSignal;
   waitIfPaused?: () => Promise<void>;
-  fetchJob: (job: T, signal: AbortSignal) => Promise<Uint8Array>;
-  onJobDownloaded: (bytesDelta: number) => void;
-  onJobReadyInOrder: (job: T, data: Uint8Array) => Promise<void>;
+  fetchJob: (job: T, signal: AbortSignal) => Promise<Uint8Array | null>;
+  onJobDownloaded: (bytesDelta: number, skipped?: boolean) => void;
+  onJobReadyInOrder: (job: T, data: Uint8Array | null) => Promise<void>;
 }): Promise<void> {
   const {
     jobs,
@@ -427,7 +504,7 @@ async function streamSegmentsInOrder<T>(params: {
   let nextToFetch = 0;
   let nextToCommit = 0;
   let reorderBufferedBytes = 0;
-  const readyMap = new Map<number, Uint8Array>();
+  const readyMap = new Map<number, Uint8Array | null>();
 
   let fatalError: unknown = null;
 
@@ -451,16 +528,17 @@ async function streamSegmentsInOrder<T>(params: {
       drainScheduled = false;
       while (!internalAbort.signal.aborted && readyMap.has(nextToCommit)) {
         const commitIdx = nextToCommit;
-        const buf = readyMap.get(commitIdx)!;
+        const buf = readyMap.get(commitIdx) ?? null;
         readyMap.delete(commitIdx);
+        const bufLen = buf?.byteLength ?? 0;
         try {
           await onJobReadyInOrder(jobs[commitIdx], buf);
         } catch (err) {
-          reorderBufferedBytes = Math.max(0, reorderBufferedBytes - buf.byteLength);
+          reorderBufferedBytes = Math.max(0, reorderBufferedBytes - bufLen);
           failWith(err);
           return;
         }
-        reorderBufferedBytes = Math.max(0, reorderBufferedBytes - buf.byteLength);
+        reorderBufferedBytes = Math.max(0, reorderBufferedBytes - bufLen);
         nextToCommit++;
         wakeAllWaiters();
       }
@@ -496,8 +574,9 @@ async function streamSegmentsInOrder<T>(params: {
         const raw = await fetchJob(jobs[idx], internalAbort.signal);
         if (internalAbort.signal.aborted) return;
         readyMap.set(idx, raw);
-        reorderBufferedBytes += raw.byteLength;
-        onJobDownloaded(raw.byteLength);
+        const bytesLen = raw?.byteLength ?? 0;
+        reorderBufferedBytes += bytesLen;
+        onJobDownloaded(bytesLen, raw === null);
         if (idx === nextToCommit) {
           void scheduleDrain();
         }
@@ -534,50 +613,240 @@ async function streamSegmentsInOrder<T>(params: {
   }
 }
 
+interface MissingSegmentBudget {
+  maxSkipped: number;
+  maxConsecutive: number;
+  skippedCount: number;
+  consecutiveMissing: number;
+}
+
+function createMissingSegmentBudget(totalSegments: number, explicitMax?: number): MissingSegmentBudget {
+  const maxSkipped =
+    explicitMax !== undefined
+      ? Math.max(0, explicitMax)
+      : totalSegments <= 3
+        ? 0
+        : Math.max(5, Math.min(50, Math.ceil(totalSegments * 0.05)));
+  const maxConsecutive = Math.min(10, Math.max(3, Math.floor(totalSegments / 2)));
+  return {
+    maxSkipped,
+    maxConsecutive,
+    skippedCount: 0,
+    consecutiveMissing: 0,
+  };
+}
+
+function createPlaylistRefresher(
+  playlist: ParsedMediaPlaylist,
+  fetcher: HlsFetchFn
+): (signal: AbortSignal) => Promise<boolean> {
+  let refreshAttempts = 0;
+  let lastRefreshAt = 0;
+  let inFlight: Promise<boolean> | null = null;
+  const MAX_REFRESHES = 2;
+  const MIN_REFRESH_INTERVAL_MS = 8_000;
+
+  return (signal: AbortSignal): Promise<boolean> => {
+    if (inFlight) return inFlight;
+    const now = Date.now();
+    if (refreshAttempts >= MAX_REFRESHES || now - lastRefreshAt < MIN_REFRESH_INTERVAL_MS) {
+      return Promise.resolve(false);
+    }
+    if (!playlist.url || !/^https?:\/\//i.test(playlist.url)) {
+      return Promise.resolve(false);
+    }
+
+    refreshAttempts++;
+    lastRefreshAt = now;
+    inFlight = (async () => {
+      try {
+        const { text, finalUrl } = await fetchTextPlaylistWithUrl(
+          playlist.url,
+          fetcher,
+          signal,
+          1,
+          '重新整理播放清單'
+        );
+        const parsed = parseM3u8(text, finalUrl);
+        if (parsed.kind !== 'media' || parsed.segments.length === 0) {
+          return false;
+        }
+        const bySeq = new Map<number, HlsSegment>();
+        for (const s of parsed.segments) {
+          bySeq.set(s.mediaSequence, s);
+        }
+        let changed = false;
+        for (let i = 0; i < playlist.segments.length; i++) {
+          const cur = playlist.segments[i];
+          const fresh = bySeq.get(cur.mediaSequence) ?? parsed.segments[i];
+          if (!fresh) continue;
+          if (fresh.uri && fresh.uri !== cur.uri) {
+            cur.uri = fresh.uri;
+            changed = true;
+          }
+          if (fresh.key?.uri && cur.key && fresh.key.uri !== cur.key.uri) {
+            cur.key.uri = fresh.key.uri;
+            changed = true;
+          }
+        }
+        return changed;
+      } catch {
+        return false;
+      } finally {
+        inFlight = null;
+      }
+    })();
+    return inFlight;
+  };
+}
+
 async function fetchAndDecryptSegment(params: {
   seg: HlsSegment;
   fetcher: HlsFetchFn;
   maxRetries: number;
   signal: AbortSignal;
   keyCache: AesKeyCache;
-}): Promise<Uint8Array> {
-  const { seg, fetcher, maxRetries, signal, keyCache } = params;
-  let raw = await fetchBinary(seg.uri, {
-    fetcher,
-    byteRange: seg.byteRange,
-    signal,
-    maxRetries,
-  });
+  refreshPlaylist?: (signal: AbortSignal) => Promise<boolean>;
+  missingBudget?: MissingSegmentBudget;
+}): Promise<Uint8Array | null> {
+  const { seg, fetcher, maxRetries, signal, keyCache, refreshPlaylist, missingBudget } = params;
 
+  const downloadRaw = (): Promise<Uint8Array> =>
+    fetchBinary(seg.uri, {
+      fetcher,
+      byteRange: seg.byteRange,
+      signal,
+      maxRetries,
+      context: `分片 #${seg.index + 1}`,
+    });
+
+  let raw: Uint8Array;
+  try {
+    raw = await downloadRaw();
+  } catch (err) {
+    if (
+      err instanceof NonRetryableHttpError &&
+      (err.status === 403 || err.status === 404 || err.status === 410)
+    ) {
+      // Try refreshing the media playlist once in case signed segment URLs expired
+      if (refreshPlaylist) {
+        const updated = await refreshPlaylist(signal);
+        if (updated) {
+          try {
+            raw = await downloadRaw();
+            if (missingBudget) missingBudget.consecutiveMissing = 0;
+            return await decryptSegmentIfNeeded(seg, raw, { fetcher, signal, maxRetries, keyCache });
+          } catch (retryErr) {
+            err = retryErr;
+          }
+        }
+      }
+
+      // Tolerate isolated permanently missing (404/410) CDN segments within budget
+      if (
+        err instanceof NonRetryableHttpError &&
+        (err.status === 404 || err.status === 410) &&
+        missingBudget &&
+        missingBudget.skippedCount < missingBudget.maxSkipped &&
+        missingBudget.consecutiveMissing < missingBudget.maxConsecutive
+      ) {
+        missingBudget.skippedCount++;
+        missingBudget.consecutiveMissing++;
+        console.warn(
+          `[hls-downloader] Skipping missing segment #${seg.index + 1} (${err.message}); skipped=${missingBudget.skippedCount}/${missingBudget.maxSkipped}`
+        );
+        return null;
+      }
+    }
+    throw err;
+  }
+
+  if (missingBudget) {
+    missingBudget.consecutiveMissing = 0;
+  }
+  return decryptSegmentIfNeeded(seg, raw, { fetcher, signal, maxRetries, keyCache });
+}
+
+async function decryptSegmentIfNeeded(
+  seg: HlsSegment,
+  raw: Uint8Array,
+  opts: { fetcher: HlsFetchFn; signal: AbortSignal; maxRetries: number; keyCache: AesKeyCache }
+): Promise<Uint8Array> {
   if (seg.key && seg.key.method === 'AES-128') {
     if (!seg.key.uri) {
       throw new Error('AES-128 加密串流缺少金鑰 URI');
     }
-    const cryptoKey = await keyCache.getKey(seg.key.uri, { fetcher, signal, maxRetries });
+    const cryptoKey = await opts.keyCache.getKey(seg.key.uri, {
+      fetcher: opts.fetcher,
+      signal: opts.signal,
+      maxRetries: opts.maxRetries,
+    });
     const iv = buildAes128Iv(seg.mediaSequence, seg.key.iv);
-    raw = await decryptAes128Cbc(raw, cryptoKey, iv);
+    return decryptAes128Cbc(raw, cryptoKey, iv);
   }
-
   return raw;
 }
 
-interface ResolvedHlsPlaylists {
+export interface ResolvedHlsPlaylists {
   videoPlaylist: ParsedMediaPlaylist;
   audioPlaylist?: ParsedMediaPlaylist;
   selectedVariant?: HlsVariant;
 }
 
+export function collectSegmentHosts(playlists: Array<ParsedMediaPlaylist | undefined>): string[] {
+  const hosts = new Set<string>();
+  const add = (uri?: string): void => {
+    if (!uri) return;
+    try {
+      const host = new URL(uri).hostname;
+      if (host) hosts.add(host);
+    } catch {
+      // ignore unparsable URIs
+    }
+  };
+  for (const pl of playlists) {
+    if (!pl) continue;
+    for (const seg of pl.segments) {
+      add(seg.uri);
+      add(seg.map?.uri);
+      add(seg.key?.uri);
+    }
+  }
+  return Array.from(hosts);
+}
+
+function extractHostsFromUrls(urls: Array<string | undefined>): string[] {
+  const hosts = new Set<string>();
+  for (const uri of urls) {
+    if (!uri) continue;
+    try {
+      const host = new URL(uri).hostname;
+      if (host) hosts.add(host);
+    } catch {
+      // ignore
+    }
+  }
+  return Array.from(hosts);
+}
+
 async function resolveHlsPlaylists(
   options: HlsDownloadOptions,
   fetcher: HlsFetchFn,
-  maxRetries: number
+  maxRetries: number,
+  onSegmentHosts?: (hosts: string[]) => Promise<void> | void
 ): Promise<ResolvedHlsPlaylists> {
   let mediaUrl = options.variantUri || options.playlistUrl;
   let audioUrl = options.audioUri;
   let selectedVariant: HlsVariant | undefined;
 
-  const rootText = await fetchTextPlaylist(options.playlistUrl, fetcher, options.signal, maxRetries);
-  const rootParsed = parseM3u8(rootText, options.playlistUrl);
+  const { text: rootText, finalUrl: rootFinalUrl } = await fetchTextPlaylistWithUrl(
+    options.playlistUrl,
+    fetcher,
+    options.signal,
+    maxRetries,
+    '主播放清單'
+  );
+  const rootParsed = parseM3u8(rootText, rootFinalUrl);
 
   let videoPlaylist: ParsedMediaPlaylist;
 
@@ -601,8 +870,21 @@ async function resolveHlsPlaylists(
       audioUrl = selectedVariant.audioUri;
     }
 
-    const mediaText = await fetchTextPlaylist(mediaUrl, fetcher, options.signal, maxRetries);
-    const mediaParsed = parseM3u8(mediaText, mediaUrl);
+    if (onSegmentHosts) {
+      const subPlaylistHosts = extractHostsFromUrls([rootFinalUrl, mediaUrl, audioUrl]);
+      if (subPlaylistHosts.length > 0) {
+        await onSegmentHosts(subPlaylistHosts);
+      }
+    }
+
+    const { text: mediaText, finalUrl: mediaFinalUrl } = await fetchTextPlaylistWithUrl(
+      mediaUrl,
+      fetcher,
+      options.signal,
+      maxRetries,
+      '子播放清單'
+    );
+    const mediaParsed = parseM3u8(mediaText, mediaFinalUrl);
     if (mediaParsed.kind !== 'media') {
       throw new Error('子播放清單格式不正確（非 Media Playlist）');
     }
@@ -624,8 +906,14 @@ async function resolveHlsPlaylists(
   let audioPlaylist: ParsedMediaPlaylist | undefined;
   if (audioUrl && audioUrl !== mediaUrl) {
     try {
-      const audioText = await fetchTextPlaylist(audioUrl, fetcher, options.signal, maxRetries);
-      const audioParsed = parseM3u8(audioText, audioUrl);
+      const { text: audioText, finalUrl: audioFinalUrl } = await fetchTextPlaylistWithUrl(
+        audioUrl,
+        fetcher,
+        options.signal,
+        maxRetries,
+        '音軌播放清單'
+      );
+      const audioParsed = parseM3u8(audioText, audioFinalUrl);
       if (audioParsed.kind === 'media' && !audioParsed.hasDrm && audioParsed.segments.length > 0) {
         audioPlaylist = audioParsed;
       }
@@ -683,15 +971,17 @@ function buildInterleavedSegmentSchedule(
 function createProgressReporter(
   totalSegments: number,
   emitProgress: (p: HlsProgressEvent) => void
-): { reportSegmentDone: (bytesDelta: number) => void; getBytesReceived: () => number } {
+): { reportSegmentDone: (bytesDelta: number, skipped?: boolean) => void; getBytesReceived: () => number } {
   let completedSegments = 0;
+  let skippedSegments = 0;
   let bytesReceived = 0;
   let lastSampleTime = Date.now();
   let lastSampleBytes = 0;
   let smoothedSpeed = 0;
 
-  const reportSegmentDone = (bytesDelta: number): void => {
+  const reportSegmentDone = (bytesDelta: number, skipped = false): void => {
     completedSegments++;
+    if (skipped) skippedSegments++;
     bytesReceived += bytesDelta;
 
     const now = Date.now();
@@ -704,6 +994,7 @@ function createProgressReporter(
     }
 
     const downloadPercent = totalSegments > 0 ? Math.round((completedSegments / totalSegments) * 92) : 0;
+    const skipNote = skippedSegments > 0 ? `（略過 ${skippedSegments} 個失效分片）` : '';
     emitProgress({
       phase: 'downloading',
       completedSegments,
@@ -711,7 +1002,7 @@ function createProgressReporter(
       bytesReceived,
       speedBps: smoothedSpeed,
       percent: Math.min(92, downloadPercent),
-      detail: `下載並寫入分片 ${completedSegments}/${totalSegments}`,
+      detail: `下載並寫入分片 ${completedSegments}/${totalSegments}${skipNote}`,
     });
   };
 
@@ -731,18 +1022,9 @@ export async function downloadAndMuxHlsToSink(
   options: HlsStreamDownloadOptions
 ): Promise<HlsStreamDownloadResult> {
   const fetcher = options.fetcher ?? defaultFetcher;
-  const concurrency = Math.max(1, Math.min(12, options.concurrency ?? DEFAULT_SEGMENT_CONCURRENCY));
   const maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
-  const maxReorderBufferBytes = Math.max(
-    4 * 1024 * 1024,
-    options.maxReorderBufferBytes ?? DEFAULT_MAX_REORDER_BUFFER_BYTES
-  );
 
-  const emitProgress = (p: HlsProgressEvent): void => {
-    options.onProgress?.(p);
-  };
-
-  emitProgress({
+  options.onProgress?.({
     phase: 'probing',
     completedSegments: 0,
     totalSegments: 0,
@@ -752,11 +1034,33 @@ export async function downloadAndMuxHlsToSink(
     detail: '正在解析 HLS 播放清單…',
   });
 
-  const { videoPlaylist, audioPlaylist, selectedVariant } = await resolveHlsPlaylists(
-    options,
-    fetcher,
-    maxRetries
+  const resolved = await resolveHlsPlaylists(options, fetcher, maxRetries, options.onSegmentHosts);
+  return muxResolvedPlaylistsToSink(resolved, options);
+}
+
+/**
+ * Streams already-resolved media playlists (HLS, or DASH representations mapped
+ * to the same segment model) through the demux → streaming MP4 mux pipeline.
+ */
+export async function muxResolvedPlaylistsToSink(
+  resolved: ResolvedHlsPlaylists,
+  options: Omit<HlsStreamDownloadOptions, 'playlistUrl'>
+): Promise<HlsStreamDownloadResult> {
+  const fetcher = options.fetcher ?? defaultFetcher;
+  const concurrency = Math.max(1, Math.min(12, options.concurrency ?? DEFAULT_SEGMENT_CONCURRENCY));
+  const maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
+  const maxReorderBufferBytes = Math.max(
+    4 * 1024 * 1024,
+    options.maxReorderBufferBytes ?? DEFAULT_MAX_REORDER_BUFFER_BYTES
   );
+  const emitProgress = (p: HlsProgressEvent): void => {
+    options.onProgress?.(p);
+  };
+  const { videoPlaylist, audioPlaylist, selectedVariant } = resolved;
+
+  if (options.onSegmentHosts) {
+    await options.onSegmentHosts(collectSegmentHosts([videoPlaylist, audioPlaylist]));
+  }
 
   const totalSegments = videoPlaylist.segments.length + (audioPlaylist?.segments.length ?? 0);
   const { reportSegmentDone, getBytesReceived } = createProgressReporter(totalSegments, emitProgress);
@@ -805,6 +1109,9 @@ export async function downloadAndMuxHlsToSink(
 
   const keyCache = new AesKeyCache();
   const schedule = buildInterleavedSegmentSchedule(videoPlaylist, audioPlaylist);
+  const missingBudget = createMissingSegmentBudget(totalSegments, options.maxSkippedSegments);
+  const videoRefresher = createPlaylistRefresher(videoPlaylist, fetcher);
+  const audioRefresher = audioPlaylist ? createPlaylistRefresher(audioPlaylist, fetcher) : undefined;
   let hasSeparateAudio = false;
 
   await streamSegmentsInOrder({
@@ -820,9 +1127,19 @@ export async function downloadAndMuxHlsToSink(
         maxRetries,
         signal: segSignal,
         keyCache,
+        refreshPlaylist: job.kind === 'video' ? videoRefresher : audioRefresher,
+        missingBudget,
       }),
     onJobDownloaded: reportSegmentDone,
     onJobReadyInOrder: async (job, raw) => {
+      if (raw === null) {
+        if (job.kind === 'video') {
+          videoDemuxer.markDiscontinuity();
+        } else {
+          audioDemuxer?.markDiscontinuity();
+        }
+        return;
+      }
       if (job.kind === 'video') {
         const drained = videoDemuxer.demuxSegment(job.seg, job.segIndex, raw, true);
         if (!drained) return;
@@ -865,6 +1182,7 @@ export async function downloadAndMuxHlsToSink(
     height: finalized.height,
     selectedVariant,
     segmentCount: totalSegments,
+    skippedSegments: missingBudget.skippedCount > 0 ? missingBudget.skippedCount : undefined,
     isEncrypted: videoPlaylist.isEncrypted || Boolean(audioPlaylist?.isEncrypted),
     hasSeparateAudio,
   };
@@ -927,6 +1245,10 @@ async function downloadAndDemuxMediaPlaylist(params: {
       }),
     onJobDownloaded: onSegmentProgress,
     onJobReadyInOrder: async (job, raw) => {
+      if (raw === null) {
+        demuxer.markDiscontinuity();
+        return;
+      }
       demuxer.demuxSegment(job.seg, job.segIndex, raw, false);
     },
   });

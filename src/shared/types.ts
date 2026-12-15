@@ -18,7 +18,8 @@ export interface MediaItem {
   domain: string;
   previewUrl?: string;
   sourceTag?: string;
-  streamType?: 'hls';
+  streamType?: 'hls' | 'dash';
+  /** Referer of the page that played the stream (HLS or DASH) */
   hlsReferer?: string;
   restricted?: boolean;
   restrictionReason?: string;
@@ -32,7 +33,8 @@ export interface ExtractedRawMedia {
   mimeType?: string;
   previewUrl?: string;
   sourceTag?: string;
-  streamType?: 'hls';
+  streamType?: 'hls' | 'dash';
+  /** Referer of the page that played the stream (HLS or DASH) */
   hlsReferer?: string;
   restricted?: boolean;
   restrictionReason?: string;
@@ -43,6 +45,7 @@ export interface ExtractedRawMedia {
 export interface CapturedHlsStream {
   url: string;
   tabId: number;
+  streamType?: 'hls' | 'dash';
   initiator?: string;
   mimeType?: string;
   capturedAt: number;

@@ -91,8 +91,25 @@ function handleCardClick(item: MediaItem, event: MouseEvent): void {
   mediaStore.toggleMediaSelection(item.id, event.shiftKey);
 }
 
-function isHlsItem(item: MediaItem): boolean {
-  return item.streamType === 'hls' || item.ext.toLowerCase() === 'm3u8';
+function getStreamKind(item: MediaItem): 'hls' | 'dash' | null {
+  if (item.streamType === 'dash' || item.ext.toLowerCase() === 'mpd') return 'dash';
+  if (item.streamType === 'hls' || item.ext.toLowerCase() === 'm3u8') return 'hls';
+  return null;
+}
+
+function isStreamItem(item: MediaItem): boolean {
+  return getStreamKind(item) !== null;
+}
+
+function streamBadgeLabel(item: MediaItem): string {
+  const kind = getStreamKind(item);
+  if (kind === 'dash') return 'DASH→MP4';
+  if (kind === 'hls') return 'HLS→MP4';
+  return item.ext || item.type;
+}
+
+function streamProtocolName(item: MediaItem): string {
+  return getStreamKind(item) === 'dash' ? 'DASH' : 'HLS';
 }
 
 function formatDuration(sec?: number): string {
@@ -286,12 +303,12 @@ function selectVariantAndDownload(item: MediaItem, variantUri?: string): void {
                 <span
                   class="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold uppercase border shadow-sm"
                   :class="
-                    isHlsItem(item)
+                    isStreamItem(item)
                       ? 'bg-ok/20 text-ok border-ok/55'
                       : 'bg-canvas/90 text-ink-primary border-line-strong/80'
                   "
                 >
-                  {{ isHlsItem(item) ? 'HLS→MP4' : item.ext || item.type }}
+                  {{ streamBadgeLabel(item) }}
                 </span>
 
                 <!-- Dimensions Badge -->
@@ -335,11 +352,11 @@ function selectVariantAndDownload(item: MediaItem, variantUri?: string): void {
                   </span>
                   <div class="flex items-center gap-1 shrink-0">
                     <button
-                      v-if="isHlsItem(item)"
+                      v-if="isStreamItem(item)"
                       type="button"
                       class="btn-ghost p-1 text-ok"
-                      title="選擇 HLS 畫質與檢視串流資訊"
-                      aria-label="選擇 HLS 畫質"
+                      :title="`選擇 ${streamProtocolName(item)} 畫質與檢視串流資訊`"
+                      :aria-label="`選擇 ${streamProtocolName(item)} 畫質`"
                       @click.stop="openQualityDialog(item)"
                     >
                       <span class="i-lucide-sliders-horizontal text-xs" />
@@ -358,8 +375,8 @@ function selectVariantAndDownload(item: MediaItem, variantUri?: string): void {
                       type="button"
                       class="btn-secondary px-1.5 py-1"
                       :disabled="item.restricted || mediaStore.downloadingIds.has(item.id)"
-                      :title="isHlsItem(item) ? '下載並合併為 MP4' : '立即下載此檔案'"
-                      :aria-label="isHlsItem(item) ? '下載並合併為 MP4' : '立即下載此檔案'"
+                      :title="isStreamItem(item) ? '下載並合併為 MP4' : '立即下載此檔案'"
+                      :aria-label="isStreamItem(item) ? '下載並合併為 MP4' : '立即下載此檔案'"
                       @click.stop="mediaStore.downloadSingleItem(item, false)"
                     >
                       <span
@@ -426,16 +443,12 @@ function selectVariantAndDownload(item: MediaItem, variantUri?: string): void {
                   <span
                     class="text-[10px] font-mono font-semibold uppercase px-1.5 py-0.2 rounded border shrink-0"
                     :class="
-                      isHlsItem(mediaStore.filteredItems[vRow.index])
+                      isStreamItem(mediaStore.filteredItems[vRow.index])
                         ? 'bg-ok/20 text-ok border-ok/45'
                         : 'bg-surface-2 text-ink-secondary border-line-subtle'
                     "
                   >
-                    {{
-                      isHlsItem(mediaStore.filteredItems[vRow.index])
-                        ? 'HLS→MP4'
-                        : mediaStore.filteredItems[vRow.index].ext || mediaStore.filteredItems[vRow.index].type
-                    }}
+                    {{ streamBadgeLabel(mediaStore.filteredItems[vRow.index]) }}
                   </span>
                 </div>
                 <div class="flex items-center gap-2 text-[11px] font-mono text-ink-muted mt-0.5">
@@ -454,11 +467,11 @@ function selectVariantAndDownload(item: MediaItem, variantUri?: string): void {
 
               <div class="flex items-center gap-1 shrink-0">
                 <button
-                  v-if="isHlsItem(mediaStore.filteredItems[vRow.index])"
+                  v-if="isStreamItem(mediaStore.filteredItems[vRow.index])"
                   type="button"
                   class="btn-ghost p-1.5 text-ok"
-                  title="選擇 HLS 畫質與檢視串流資訊"
-                  aria-label="選擇 HLS 畫質"
+                  :title="`選擇 ${streamProtocolName(mediaStore.filteredItems[vRow.index])} 畫質與檢視串流資訊`"
+                  :aria-label="`選擇 ${streamProtocolName(mediaStore.filteredItems[vRow.index])} 畫質`"
                   @click.stop="openQualityDialog(mediaStore.filteredItems[vRow.index])"
                 >
                   <span class="i-lucide-sliders-horizontal text-xs" />
@@ -470,7 +483,7 @@ function selectVariantAndDownload(item: MediaItem, variantUri?: string): void {
                     mediaStore.filteredItems[vRow.index].restricted ||
                     mediaStore.downloadingIds.has(mediaStore.filteredItems[vRow.index].id)
                   "
-                  :title="isHlsItem(mediaStore.filteredItems[vRow.index]) ? '下載並合併為 MP4' : '單檔下載'"
+                  :title="isStreamItem(mediaStore.filteredItems[vRow.index]) ? '下載並合併為 MP4' : '單檔下載'"
                   @click.stop="mediaStore.downloadSingleItem(mediaStore.filteredItems[vRow.index])"
                 >
                   <span class="i-lucide-arrow-down-to-line text-xs" />
@@ -493,7 +506,7 @@ function selectVariantAndDownload(item: MediaItem, variantUri?: string): void {
           <div class="min-w-0">
             <h3 class="text-xs font-semibold text-ink-primary flex items-center gap-1.5">
               <span class="i-lucide-film text-ok text-sm" />
-              <span>HLS 畫質與串流資訊</span>
+              <span>{{ streamProtocolName(qualityDialogItem) }} 畫質與串流資訊</span>
             </h3>
             <p class="text-[10px] font-mono text-ink-muted truncate mt-0.5" :title="qualityDialogItem.url">
               {{ qualityDialogItem.originalFilename }}.mp4
@@ -515,7 +528,13 @@ function selectVariantAndDownload(item: MediaItem, variantUri?: string): void {
           class="py-6 flex flex-col items-center justify-center gap-2 text-ink-secondary"
         >
           <span class="i-lucide-loader-2 animate-spin text-xl text-ok" />
-          <span class="text-xs">正在解析 M3U8 播放清單…</span>
+          <span class="text-xs">
+            {{
+              getStreamKind(qualityDialogItem) === 'dash'
+                ? '正在解析 MPD 串流清單…'
+                : '正在解析 M3U8 播放清單…'
+            }}
+          </span>
         </div>
 
         <!-- Error -->
@@ -540,6 +559,13 @@ function selectVariantAndDownload(item: MediaItem, variantUri?: string): void {
             class="rounded bg-danger/12 border border-danger/40 p-2 text-xs text-danger"
           >
             {{ mediaStore.hlsProbeMap[qualityDialogItem.id]?.result?.drmReason || '偵測到 DRM 加密，無法下載' }}
+          </div>
+
+          <div
+            v-else-if="mediaStore.hlsProbeMap[qualityDialogItem.id]?.result?.unsupportedReason"
+            class="rounded bg-warn/15 border border-warn/45 p-2 text-xs text-warn"
+          >
+            {{ mediaStore.hlsProbeMap[qualityDialogItem.id]?.result?.unsupportedReason }}
           </div>
 
           <!-- Master Playlist Variants -->
@@ -628,7 +654,12 @@ function selectVariantAndDownload(item: MediaItem, variantUri?: string): void {
           <button
             type="button"
             class="btn-primary px-3 py-1 text-xs"
-            :disabled="Boolean(mediaStore.hlsProbeMap[qualityDialogItem.id]?.result?.hasDrm)"
+            :disabled="
+              Boolean(
+                mediaStore.hlsProbeMap[qualityDialogItem.id]?.result?.hasDrm ||
+                  mediaStore.hlsProbeMap[qualityDialogItem.id]?.result?.unsupportedReason
+              )
+            "
             @click="
               selectVariantAndDownload(
                 qualityDialogItem,

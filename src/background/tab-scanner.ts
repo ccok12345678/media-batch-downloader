@@ -7,11 +7,12 @@ import type {
 } from '../shared/types';
 import {
   checkTabScannable,
+  detectStreamType,
   extractDomain,
   extractFilenameAndExt,
   hashString,
-  isHlsUrl,
   normalizeUrl,
+  resolveStreamReferer,
 } from '../shared/url-utils';
 import { getUserSettings, saveLastScanResult, STORAGE_KEYS } from '../shared/storage';
 import { EXTRACTOR_VERSION } from '../content/media-extractor';
@@ -253,7 +254,7 @@ export function mergeTabItemsIntoMap(
       if ((raw.height ?? 0) > (existing.height ?? 0)) existing.height = raw.height;
       if (!existing.previewUrl && raw.previewUrl) existing.previewUrl = raw.previewUrl;
       if (!existing.mimeType && raw.mimeType) existing.mimeType = raw.mimeType;
-      if (raw.streamType === 'hls') existing.streamType = 'hls';
+      if (raw.streamType) existing.streamType = raw.streamType;
       if (!existing.hlsReferer && raw.hlsReferer) existing.hlsReferer = raw.hlsReferer;
 
       if (!tabEntry) {
@@ -265,14 +266,22 @@ export function mergeTabItemsIntoMap(
     }
 
     const { filename, ext: rawExt } = extractFilenameAndExt(normalized, raw.mimeType);
-    const isHls = raw.streamType === 'hls' || isHlsUrl(normalized, raw.mimeType);
-    const ext = rawExt || (isHls ? 'm3u8' : '');
+    const streamType = raw.streamType ?? detectStreamType(normalized, raw.mimeType);
+    const isStream = Boolean(streamType);
+    const defaultExt = streamType === 'dash' ? 'mpd' : streamType === 'hls' ? 'm3u8' : '';
+    const defaultMime =
+      streamType === 'dash'
+        ? 'application/dash+xml'
+        : streamType === 'hls'
+          ? 'application/vnd.apple.mpegurl'
+          : undefined;
+    const ext = rawExt || defaultExt;
     const item: MediaItem = {
       id: hashString(normalized),
       url: normalized,
-      type: isHls ? 'video' : raw.type,
+      type: isStream ? 'video' : raw.type,
       ext,
-      mimeType: raw.mimeType ?? (isHls ? 'application/vnd.apple.mpegurl' : undefined),
+      mimeType: raw.mimeType ?? defaultMime,
       originalFilename: filename,
       width: raw.width,
       height: raw.height,
@@ -282,10 +291,10 @@ export function mergeTabItemsIntoMap(
       domain: extractDomain(normalized),
       previewUrl: raw.previewUrl ?? (raw.type === 'image' ? normalized : undefined),
       sourceTag: raw.sourceTag,
-      streamType: isHls ? 'hls' : undefined,
-      hlsReferer: isHls ? raw.hlsReferer || tabUrl : undefined,
-      restricted: isHls ? false : raw.restricted,
-      restrictionReason: isHls ? undefined : raw.restrictionReason,
+      streamType,
+      hlsReferer: isStream ? raw.hlsReferer || tabUrl : undefined,
+      restricted: isStream ? false : raw.restricted,
+      restrictionReason: isStream ? undefined : raw.restrictionReason,
     };
     merged.set(normalized, item);
     seenInTab.set(normalized, item);
@@ -564,21 +573,26 @@ export async function scanTabs(options: ScanTabsOptions = {}): Promise<ScanTabsD
 
     // Borrow poster & dimensions from any DOM <video> on this tab (common for blob: MSE players)
     const domVideo = baseItems.find((i) => i.type === 'video' && (i.previewUrl || i.width || i.height));
-    const hlsRawItems: ExtractedRawMedia[] = captured.map((stream) => ({
-      url: stream.url,
-      type: 'video',
-      mimeType: stream.mimeType || 'application/vnd.apple.mpegurl',
-      width: domVideo?.width,
-      height: domVideo?.height,
-      previewUrl: domVideo?.previewUrl,
-      sourceTag: 'webrequest-hls',
-      streamType: 'hls',
-      hlsReferer: tabUrl || stream.initiator,
-      restricted: false,
-      normalized: true,
-    }));
+    const streamRawItems: ExtractedRawMedia[] = captured.map((stream) => {
+      const streamType = stream.streamType ?? detectStreamType(stream.url, stream.mimeType) ?? 'hls';
+      const defaultMime =
+        streamType === 'dash' ? 'application/dash+xml' : 'application/vnd.apple.mpegurl';
+      return {
+        url: stream.url,
+        type: 'video',
+        mimeType: stream.mimeType || defaultMime,
+        width: domVideo?.width,
+        height: domVideo?.height,
+        previewUrl: domVideo?.previewUrl,
+        sourceTag: streamType === 'dash' ? 'webrequest-dash' : 'webrequest-hls',
+        streamType,
+        hlsReferer: resolveStreamReferer(tabUrl, stream.initiator),
+        restricted: false,
+        normalized: true,
+      };
+    });
 
-    return [...baseItems, ...hlsRawItems];
+    return [...baseItems, ...streamRawItems];
   };
 
   const processTab = async (tab: chrome.tabs.Tab): Promise<void> => {

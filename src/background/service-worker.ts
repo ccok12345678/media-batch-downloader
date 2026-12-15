@@ -21,9 +21,9 @@ import {
 import {
   clearCapturedHlsStreamsForTab,
   clearHlsRefererRule,
+  detectStreamNetworkRequest,
   extractContentTypeHeader,
   getCapturedHlsStreamsForTab,
-  isHlsNetworkRequest,
   recordCapturedHlsStream,
   setHlsRefererRule,
 } from './hls-sniffer';
@@ -69,37 +69,47 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   void clearCapturedHlsStreamsForTab(tabId);
 });
 
-// Passive HLS (.m3u8) network sniffer (MV3 non-blocking webRequest)
-if (chrome.webRequest?.onBeforeRequest) {
-  chrome.webRequest.onBeforeRequest.addListener(
-    (details) => {
-      if (details.tabId >= 0 && isHlsNetworkRequest(details.url)) {
-        void recordCapturedHlsStream({
-          tabId: details.tabId,
-          url: details.url,
-          initiator: details.initiator,
-        });
-      }
-      return undefined;
-    },
-    { urls: ['<all_urls>'] }
-  );
-}
-
+// Passive HLS (.m3u8) / DASH (.mpd) manifest network sniffer (MV3 non-blocking webRequest)
+// Only record successful (2xx) responses so 404 probes and pre-redirect 3xx URLs are excluded.
 if (chrome.webRequest?.onHeadersReceived) {
   chrome.webRequest.onHeadersReceived.addListener(
     (details) => {
       if (details.tabId < 0) return undefined;
+      if (details.statusCode < 200 || details.statusCode >= 300) return undefined;
       const contentType = extractContentTypeHeader(details.responseHeaders);
-      if (isHlsNetworkRequest(details.url, contentType)) {
+      const streamType = detectStreamNetworkRequest(details.url, contentType);
+      if (streamType) {
         void recordCapturedHlsStream({
           tabId: details.tabId,
           url: details.url,
           initiator: details.initiator,
           mimeType: contentType,
+          streamType,
         });
       }
       return undefined;
+    },
+    { urls: ['<all_urls>'] },
+    ['responseHeaders']
+  );
+}
+
+if (chrome.webRequest?.onCompleted) {
+  chrome.webRequest.onCompleted.addListener(
+    (details) => {
+      if (details.tabId < 0 || !details.fromCache) return;
+      if (details.statusCode < 200 || details.statusCode >= 300) return;
+      const contentType = extractContentTypeHeader(details.responseHeaders);
+      const streamType = detectStreamNetworkRequest(details.url, contentType);
+      if (streamType) {
+        void recordCapturedHlsStream({
+          tabId: details.tabId,
+          url: details.url,
+          initiator: details.initiator,
+          mimeType: contentType,
+          streamType,
+        });
+      }
     },
     { urls: ['<all_urls>'] },
     ['responseHeaders']

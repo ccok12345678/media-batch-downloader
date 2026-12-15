@@ -1,15 +1,15 @@
 import type { ExtractedRawMedia } from '../shared/types';
 import {
   detectMediaRestriction,
+  detectStreamType,
   extractFilenameAndExt,
   inferMediaTypeFromExt,
-  isHlsUrl,
   normalizeUrl,
   parseBestSrcsetUrl,
   resolveAbsoluteUrl,
 } from '../shared/url-utils';
 
-export const EXTRACTOR_VERSION = 4;
+export const EXTRACTOR_VERSION = 5;
 
 export interface ExtractionOptions {
   includeBackgroundImages?: boolean;
@@ -22,7 +22,7 @@ const CSS_URL_REGEX = /url\(\s*(['"]?)(.*?)\1\s*\)/gi;
 
 // Fast pre-filter for <a href> to avoid constructing URL objects on normal page links
 const MEDIA_HREF_HINT_REGEX =
-  /\.(?:jpe?g|png|gif|webp|avif|svg|bmp|ico|tiff?|jfif|heic|mp4|webm|mov|m4v|ogv|ogg|avi|mkv|flv|wmv|m3u8)(?:[?#]|$)|[?&](?:format|fm|ext)=/i;
+  /\.(?:jpe?g|png|gif|webp|avif|svg|bmp|ico|tiff?|jfif|heic|mp4|webm|mov|m4v|ogv|ogg|avi|mkv|flv|wmv|m3u8|mpd)(?:[?#]|$)|[?&](?:format|fm|ext)=/i;
 
 // Tags that virtually never carry meaningful CSS background-image assets
 const SKIP_BG_TAGS = new Set([
@@ -202,7 +202,7 @@ export function extractMediaFromDocumentSync(
     if (!resolved) return;
     const normalized = normalizeUrl(resolved);
     const restriction = detectMediaRestriction(normalized);
-    const hlsDetected = item.streamType === 'hls' || isHlsUrl(normalized, item.mimeType);
+    const streamType = item.streamType ?? detectStreamType(normalized, item.mimeType);
 
     const existing = dedupMap.get(normalized);
     if (existing) {
@@ -210,7 +210,7 @@ export function extractMediaFromDocumentSync(
       if ((item.height ?? 0) > (existing.height ?? 0)) existing.height = item.height;
       if (!existing.previewUrl && item.previewUrl) existing.previewUrl = item.previewUrl;
       if (!existing.mimeType && item.mimeType) existing.mimeType = item.mimeType;
-      if (hlsDetected) existing.streamType = 'hls';
+      if (streamType) existing.streamType = streamType;
       if (!existing.hlsReferer && item.hlsReferer) existing.hlsReferer = item.hlsReferer;
       return;
     }
@@ -219,10 +219,10 @@ export function extractMediaFromDocumentSync(
       ...item,
       url: normalized,
       normalized: true,
-      streamType: hlsDetected ? 'hls' : item.streamType,
-      hlsReferer: hlsDetected ? item.hlsReferer || baseUrl : item.hlsReferer,
-      restricted: item.restricted ?? restriction.restricted,
-      restrictionReason: item.restrictionReason ?? restriction.reason,
+      streamType,
+      hlsReferer: streamType ? item.hlsReferer || baseUrl : item.hlsReferer,
+      restricted: streamType ? false : (item.restricted ?? restriction.restricted),
+      restrictionReason: streamType ? undefined : (item.restrictionReason ?? restriction.reason),
     });
   };
 
@@ -342,22 +342,24 @@ export function extractMediaFromDocumentSync(
     }
   }
 
-  // 3b. Scan PerformanceResourceTiming for already-loaded HLS (.m3u8) playlists
+  // 3b. Scan PerformanceResourceTiming for already-loaded HLS (.m3u8) / DASH (.mpd) manifests
   try {
     const perfEntries = win.performance?.getEntriesByType?.('resource');
     if (Array.isArray(perfEntries)) {
       for (let i = 0; i < perfEntries.length; i++) {
         const entryName = perfEntries[i]?.name;
-        if (typeof entryName === 'string' && isHlsUrl(entryName)) {
+        const detected = typeof entryName === 'string' ? detectStreamType(entryName) : undefined;
+        if (detected) {
           registerItem({
             url: entryName,
             type: 'video',
-            mimeType: 'application/vnd.apple.mpegurl',
+            mimeType:
+              detected === 'dash' ? 'application/dash+xml' : 'application/vnd.apple.mpegurl',
             width: primaryVideoMeta?.width,
             height: primaryVideoMeta?.height,
             previewUrl: primaryVideoMeta?.poster,
-            sourceTag: 'perf-hls',
-            streamType: 'hls',
+            sourceTag: detected === 'dash' ? 'perf-dash' : 'perf-hls',
+            streamType: detected,
             hlsReferer: baseUrl,
           });
         }
