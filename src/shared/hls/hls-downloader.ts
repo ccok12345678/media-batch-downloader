@@ -838,42 +838,6 @@ function extractHostsFromUrls(urls: Array<string | undefined>): string[] {
   return Array.from(hosts);
 }
 
-export function collectSegmentHosts(playlists: Array<ParsedMediaPlaylist | undefined>): string[] {
-  const hosts = new Set<string>();
-  const add = (uri?: string): void => {
-    if (!uri) return;
-    try {
-      const host = new URL(uri).hostname;
-      if (host) hosts.add(host);
-    } catch {
-      // ignore unparsable URIs
-    }
-  };
-  for (const pl of playlists) {
-    if (!pl) continue;
-    for (const seg of pl.segments) {
-      add(seg.uri);
-      add(seg.map?.uri);
-      add(seg.key?.uri);
-    }
-  }
-  return Array.from(hosts);
-}
-
-function extractHostsFromUrls(urls: Array<string | undefined>): string[] {
-  const hosts = new Set<string>();
-  for (const uri of urls) {
-    if (!uri) continue;
-    try {
-      const host = new URL(uri).hostname;
-      if (host) hosts.add(host);
-    } catch {
-      // ignore
-    }
-  }
-  return Array.from(hosts);
-}
-
 async function resolveHlsPlaylists(
   options: HlsDownloadOptions,
   fetcher: HlsFetchFn,
