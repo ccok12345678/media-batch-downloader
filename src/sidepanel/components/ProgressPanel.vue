@@ -206,7 +206,7 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
                 v-if="isHlsTask(task)"
                 class="px-1 py-0.5 rounded text-[9px] font-mono font-semibold bg-ok/15 text-ok border border-ok/35 shrink-0"
               >
-                HLS→MP4
+                {{ task.streamType === 'dash' ? 'DASH→MP4' : 'HLS→MP4' }}
               </span>
               <p
                 class="text-xs font-semibold text-ink-primary truncate"

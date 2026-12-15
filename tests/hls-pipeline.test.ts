@@ -1057,4 +1057,172 @@ seg0.ts
       0xfd, 0xf8, 0xf8, 0x00,
     ]);
   });
+
+  it('resolves relative variant and segment URIs against redirected response URLs and registers variant hosts early', async () => {
+    const masterM3u8 = [
+      '#EXTM3U',
+      '#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720',
+      '720p/video.m3u8',
+    ].join('\n');
+
+    const mediaM3u8 = [
+      '#EXTM3U',
+      '#EXT-X-TARGETDURATION:4',
+      '#EXTINF:4.0,',
+      'seg0.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+
+    const seg0 = buildSyntheticTsSegment(0, true);
+    const registeredHosts: string[] = [];
+
+    const makeRedirectedResponse = (body: BodyInit, finalUrl: string): Response => {
+      const resp = new Response(body, { status: 200 });
+      Object.defineProperty(resp, 'url', { value: finalUrl });
+      return resp;
+    };
+
+    const fetcher = async (url: string): Promise<Response> => {
+      if (url === 'https://entry.test/play/123.m3u8') {
+        return makeRedirectedResponse(masterM3u8, 'https://cdn-edge.test/videos/123/master.m3u8');
+      }
+      if (url === 'https://cdn-edge.test/videos/123/720p/video.m3u8') {
+        expect(registeredHosts).toContain('cdn-edge.test');
+        return makeRedirectedResponse(mediaM3u8, 'https://media-node.test/hls/123/720p/index.m3u8');
+      }
+      if (url === 'https://media-node.test/hls/123/720p/seg0.ts') {
+        expect(registeredHosts).toContain('media-node.test');
+        return new Response(seg0.slice().buffer, { status: 200 });
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+
+    const sink = new MemorySeekableSink(4096);
+    const result = await downloadAndMuxHlsToSink({
+      playlistUrl: 'https://entry.test/play/123.m3u8',
+      fetcher,
+      sink,
+      onSegmentHosts: (hosts) => {
+        registeredHosts.push(...hosts);
+      },
+    });
+
+    expect(result.segmentCount).toBe(1);
+    expect(result.totalBytes).toBeGreaterThan(0);
+  });
+
+  it('fails fast without retrying on HTTP 404 and includes phase and failed URL in error message', async () => {
+    let attempts = 0;
+    const fetcher = async (url: string): Promise<Response> => {
+      attempts++;
+      const resp = new Response('Not Found', { status: 404, statusText: 'Not Found' });
+      Object.defineProperty(resp, 'url', { value: url });
+      return resp;
+    };
+
+    const sink = new MemorySeekableSink(4096);
+    await expect(
+      downloadAndMuxHlsToSink({
+        playlistUrl: 'https://cdn.test/missing/playlist.m3u8',
+        maxRetries: 3,
+        fetcher,
+        sink,
+      })
+    ).rejects.toThrow(/主播放清單：HTTP 404.*cdn\.test\/missing\/playlist\.m3u8/);
+
+    expect(attempts).toBe(1);
+  });
+
+  it('skips isolated HTTP 404 segments with discontinuity and completes MP4 remux', async () => {
+    const mediaM3u8 = [
+      '#EXTM3U',
+      '#EXT-X-TARGETDURATION:4',
+      '#EXTINF:4.0,',
+      'seg0.ts',
+      '#EXTINF:4.0,',
+      'seg1.ts',
+      '#EXTINF:4.0,',
+      'seg2-missing.ts',
+      '#EXTINF:4.0,',
+      'seg3.ts',
+      '#EXTINF:4.0,',
+      'seg4.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+
+    const segMap: Record<string, Uint8Array> = {
+      'https://cdn.test/seg0.ts': buildSyntheticTsSegment(0, true),
+      'https://cdn.test/seg1.ts': buildSyntheticTsSegment(6000, true),
+      'https://cdn.test/seg3.ts': buildSyntheticTsSegment(18000, true),
+      'https://cdn.test/seg4.ts': buildSyntheticTsSegment(24000, true),
+    };
+
+    const fetcher = async (url: string): Promise<Response> => {
+      if (url === 'https://cdn.test/list.m3u8') {
+        return new Response(mediaM3u8, { status: 200 });
+      }
+      const data = segMap[url];
+      if (data) return new Response(data.slice().buffer, { status: 200 });
+      return new Response('Not Found', { status: 404 });
+    };
+
+    const sink = new MemorySeekableSink(4096);
+    const result = await downloadAndMuxHlsToSink({
+      playlistUrl: 'https://cdn.test/list.m3u8',
+      concurrency: 2,
+      fetcher,
+      sink,
+    });
+
+    expect(result.segmentCount).toBe(5);
+    expect(result.skippedSegments).toBe(1);
+    expect(result.totalBytes).toBeGreaterThan(0);
+    expect(readTopLevelBoxTypes(sink.toUint8Array())).toEqual(['ftyp', 'free', 'mdat', 'moov']);
+  });
+
+  it('refreshes media playlist on HTTP 404/403 when server issues updated signed segment URLs', async () => {
+    let playlistFetchCount = 0;
+    const seg0 = buildSyntheticTsSegment(0, true);
+    const seg1 = buildSyntheticTsSegment(6000, true);
+
+    const fetcher = async (url: string): Promise<Response> => {
+      if (url === 'https://cdn.test/signed.m3u8') {
+        playlistFetchCount++;
+        const token = playlistFetchCount === 1 ? 'expired' : 'fresh';
+        const body = [
+          '#EXTM3U',
+          '#EXT-X-TARGETDURATION:4',
+          '#EXTINF:4.0,',
+          `seg0.ts?sig=${token}`,
+          '#EXTINF:4.0,',
+          `seg1.ts?sig=${token}`,
+          '#EXT-X-ENDLIST',
+        ].join('\n');
+        return new Response(body, { status: 200 });
+      }
+      if (url === 'https://cdn.test/seg0.ts?sig=expired') {
+        return new Response(seg0.slice().buffer, { status: 200 });
+      }
+      if (url === 'https://cdn.test/seg1.ts?sig=expired') {
+        return new Response('Not Found', { status: 404 });
+      }
+      if (url === 'https://cdn.test/seg1.ts?sig=fresh') {
+        return new Response(seg1.slice().buffer, { status: 200 });
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+
+    const sink = new MemorySeekableSink(4096);
+    const result = await downloadAndMuxHlsToSink({
+      playlistUrl: 'https://cdn.test/signed.m3u8',
+      concurrency: 1,
+      fetcher,
+      sink,
+    });
+
+    expect(playlistFetchCount).toBe(2);
+    expect(result.segmentCount).toBe(2);
+    expect(result.skippedSegments).toBeUndefined();
+    expect(result.totalBytes).toBeGreaterThan(0);
+  });
 });

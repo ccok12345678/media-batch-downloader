@@ -3,6 +3,7 @@ import { computed, ref } from 'vue';
 import type { ConflictAction, DownloadQueueState, DownloadTask } from '@/shared/types';
 import { STORAGE_KEYS } from '@/shared/storage';
 import { downloadAndMuxHlsToSink, type HlsDownloadPhase } from '@/shared/hls/hls-downloader';
+import { downloadAndMuxDashToSink } from '@/shared/dash/dash-downloader';
 import { MemorySeekableSink } from '@/shared/hls/mp4-muxer';
 import {
   cleanupStaleOpfsTempFiles,
@@ -24,6 +25,7 @@ interface LiveProgressSample {
 
 export interface HlsUiTask extends DownloadTask {
   isHls: true;
+  streamType?: 'hls' | 'dash';
   hlsPhase?: HlsDownloadPhase;
   hlsDetail?: string;
   hlsPercent?: number;
@@ -47,6 +49,7 @@ export interface EnqueueHlsInput {
   targetRelativePath: string;
   conflictAction: ConflictAction;
   sourceTabId?: number;
+  streamType?: 'hls' | 'dash';
   hlsReferer?: string;
   variantUri?: string;
   saveAs?: boolean;
@@ -70,12 +73,17 @@ interface PendingBlobDownload {
 const HLS_MAX_CONCURRENT_JOBS = 1;
 let nextRuleSeq = 1;
 
-function buildRuleDomains(url: string, variantUri?: string): string[] {
+function expandRuleDomains(urlsOrHosts: Array<string | undefined>): string[] {
   const domains = new Set<string>();
   const addHost = (raw?: string): void => {
     if (!raw) return;
-    const host = extractDomain(raw);
-    if (!host || host === 'data-url') return;
+    let host = '';
+    if (/^https?:\/\//i.test(raw)) {
+      host = extractDomain(raw);
+    } else if (!raw.includes('/') && !raw.includes(' ') && raw.includes('.')) {
+      host = raw.trim().toLowerCase();
+    }
+    if (!host || host === 'data-url' || host === 'unknown') return;
     domains.add(host);
     // Also add parent eTLD+1 candidate (last 2 labels) so sibling CDN subdomains get Referer too
     const parts = host.split('.');
@@ -83,8 +91,9 @@ function buildRuleDomains(url: string, variantUri?: string): string[] {
       domains.add(parts.slice(-2).join('.'));
     }
   };
-  addHost(url);
-  addHost(variantUri);
+  for (const item of urlsOrHosts) {
+    addHost(item);
+  }
   return Array.from(domains);
 }
 
@@ -399,6 +408,7 @@ export const useDownloadStore = defineStore('downloads', () => {
     };
     hlsControllers.set(task.taskId, ctrl);
 
+    const isDash = task.streamType === 'dash';
     task.status = 'downloading';
     task.error = undefined;
     task.bytesReceived = 0;
@@ -406,7 +416,7 @@ export const useDownloadStore = defineStore('downloads', () => {
     task.speedBps = 0;
     task.hlsPhase = 'probing';
     task.hlsPercent = 0;
-    task.hlsDetail = '正在解析 HLS 播放清單…';
+    task.hlsDetail = isDash ? '正在解析 DASH 清單…' : '正在解析 HLS 播放清單…';
 
     const waitIfPaused = async (): Promise<void> => {
       if (!ctrl.paused) return;
@@ -416,25 +426,35 @@ export const useDownloadStore = defineStore('downloads', () => {
     };
 
     let refererRuleInstalled = false;
+    const installedRuleDomains = new Set<string>();
     let localTarget: LocalWritableTarget | null = null;
     let opfsTemp: OpfsTempWritableHandle | null = null;
     let memoryFallbackSink: MemorySeekableSink | null = null;
 
-    try {
-      if (task.hlsReferer) {
-        const domains = buildRuleDomains(task.url, task.variantUri);
-        if (domains.length > 0) {
-          await sendRuntimeMessage({
-            type: 'SET_HLS_REFERER_RULE',
-            payload: {
-              ruleId,
-              domains,
-              referer: task.hlsReferer,
-            },
-          }).catch(() => {});
-          refererRuleInstalled = true;
+    const ensureRefererRuleFor = async (urlsOrHosts: Array<string | undefined>): Promise<void> => {
+      if (!task.hlsReferer) return;
+      const expanded = expandRuleDomains(urlsOrHosts);
+      let added = false;
+      for (const d of expanded) {
+        if (!installedRuleDomains.has(d)) {
+          installedRuleDomains.add(d);
+          added = true;
         }
       }
+      if (!added || installedRuleDomains.size === 0) return;
+      await sendRuntimeMessage({
+        type: 'SET_HLS_REFERER_RULE',
+        payload: {
+          ruleId,
+          domains: Array.from(installedRuleDomains),
+          referer: task.hlsReferer,
+        },
+      }).catch(() => {});
+      refererRuleInstalled = true;
+    };
+
+    try {
+      await ensureRefererRuleFor([task.url, isDash ? undefined : task.variantUri]);
 
       if (ctrl.localDirHandle) {
         localTarget = await openLocalDirectoryWritable(
@@ -444,7 +464,7 @@ export const useDownloadStore = defineStore('downloads', () => {
         );
       } else if (isOpfsSupported()) {
         try {
-          opfsTemp = await openOpfsTempWritable('hls');
+          opfsTemp = await openOpfsTempWritable(isDash ? 'dash' : 'hls');
         } catch (opfsErr) {
           console.warn('[downloadStore] Failed to open OPFS temp file, falling back to memory sink:', opfsErr);
           memoryFallbackSink = new MemorySeekableSink();
@@ -454,15 +474,21 @@ export const useDownloadStore = defineStore('downloads', () => {
       }
 
       const activeSink = localTarget?.sink ?? opfsTemp?.sink ?? memoryFallbackSink!;
-
-      const result = await downloadAndMuxHlsToSink({
-        playlistUrl: task.url,
-        variantUri: task.variantUri,
+      const sharedStreamOpts = {
         concurrency: Math.max(3, Math.min(8, concurrency.value * 2)),
         signal: abort.signal,
         waitIfPaused,
         sink: activeSink,
-        onProgress: (p) => {
+        onSegmentHosts: (hosts: string[]) => ensureRefererRuleFor(hosts),
+        onProgress: (p: {
+          phase: HlsDownloadPhase;
+          detail: string;
+          completedSegments: number;
+          totalSegments: number;
+          bytesReceived: number;
+          speedBps: number;
+          percent: number;
+        }) => {
           task.hlsPhase = p.phase;
           task.hlsDetail = p.detail;
           task.completedSegments = p.completedSegments;
@@ -471,7 +497,19 @@ export const useDownloadStore = defineStore('downloads', () => {
           task.speedBps = p.speedBps;
           task.hlsPercent = p.percent;
         },
-      });
+      };
+
+      const result = isDash
+        ? await downloadAndMuxDashToSink({
+            manifestUrl: task.url,
+            videoRepresentationId: task.variantUri,
+            ...sharedStreamOpts,
+          })
+        : await downloadAndMuxHlsToSink({
+            playlistUrl: task.url,
+            variantUri: task.variantUri,
+            ...sharedStreamOpts,
+          });
 
       if (abort.signal.aborted) {
         if (localTarget) {
@@ -544,7 +582,8 @@ export const useDownloadStore = defineStore('downloads', () => {
       task.status = 'completed';
       task.hlsPercent = 100;
       task.speedBps = 0;
-      task.hlsDetail = `已完成合併（${result.segmentCount} 分片${result.isEncrypted ? ' · AES-128' : ''}）`;
+      const skippedNote = result.skippedSegments ? ` · 略過 ${result.skippedSegments} 個失效分片` : '';
+      task.hlsDetail = `已完成合併（${result.segmentCount} 分片${result.isEncrypted ? ' · AES-128' : ''}${skippedNote}）`;
       task.completedAt = Date.now();
     } catch (err) {
       if (localTarget) {
@@ -582,8 +621,10 @@ export const useDownloadStore = defineStore('downloads', () => {
   }
 
   function enqueueHlsDownload(input: EnqueueHlsInput): HlsUiTask {
-    const batchId = `hls_batch_${Date.now()}`;
-    const taskId = `hls_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const streamType = input.streamType ?? 'hls';
+    const prefix = streamType === 'dash' ? 'dash' : 'hls';
+    const batchId = `${prefix}_batch_${Date.now()}`;
+    const taskId = `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const task: HlsUiTask = {
       taskId,
       batchId,
@@ -598,6 +639,7 @@ export const useDownloadStore = defineStore('downloads', () => {
       speedBps: 0,
       createdAt: Date.now(),
       isHls: true,
+      streamType,
       hlsPhase: 'probing',
       hlsPercent: 0,
       hlsDetail: '等待開始…',

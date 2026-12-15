@@ -11,7 +11,7 @@
 ### 1. 單分頁與多分頁媒體掃描
 - **彈性分頁範圍**：支援僅掃描目前作用中分頁，或列出目前視窗／所有視窗的分頁進行多選、全選、反選與關鍵字篩選。
 - **全面媒體探測**：按需透過 `chrome.scripting.executeScript`（含 `allFrames`）擷取 `<img>`（含 `srcset` 最高解析度與常見 Lazy-Load 屬性）、`<picture>`、CSS `background-image`、`<video>` / `<source>` / `poster`、指向媒體的 `<a href>` 及 Open Graph 圖片。
-- **跨分頁去重與安全過濾**：自動標準化 URL 並合併重複資源，安全跳過 `chrome://`、`chrome-extension://`、`about:`、`edge://` 及 Chrome Web Store 等系統受保護頁面，並明確標示不支援直接下載的 `blob:` / HLS / DASH / DRM 串流。
+- **跨分頁去重與安全過濾**：自動標準化 URL 並合併重複資源，安全跳過 `chrome://`、`chrome-extension://`、`about:`、`edge://` 及 Chrome Web Store 等系統受保護頁面；自動偵測網頁播放的 HLS（`.m3u8`）與 MPEG-DASH（`.mpd`）串流並支援畫質選擇與本機無損合併為 MP4，並明確標示 DRM 加密或未偵測到清單的 `blob:` 受限串流。
 
 ### 2. 多維度即時篩選
 - **條件組合**：支援媒體類型（圖片／影片）、動態副檔名標籤、來源分頁、來源網址／網域、檔案名稱（包含／排除／Regex／大小寫敏感）與最小寬高尺寸過濾。
@@ -124,6 +124,7 @@ downloader-extension/
 │   ├── manifest.json              # Manifest V3 設定檔
 │   ├── background/
 │   │   ├── service-worker.ts      # 頂層事件監聽與訊息路由
+│   │   ├── hls-sniffer.ts         # HLS (.m3u8) / DASH (.mpd) 網路嗅探與 Referer 規則
 │   │   ├── tab-scanner.ts         # 多分頁腳本注入、結果彙整與防盜鏈重試
 │   │   ├── download-manager.ts    # 並發下載佇列與狀態管理
 │   │   └── filename-resolver.ts   # onDeterminingFilename 副檔名補齊與衝突策略
@@ -135,8 +136,10 @@ downloader-extension/
 │   │   ├── filter-engine.ts       # 多維度篩選純函式引擎
 │   │   ├── rename-engine.ts       # 模板解析、取代、檔名清理與防撞名引擎
 │   │   ├── url-utils.ts           # URL 標準化、srcset 解析與副檔名推斷
-│   │   ├── fs-access.ts           # File System Access API 本機資料夾封裝
-│   │   └── settings-io.ts         # 設定檔 JSON 匯入／匯出驗證
+│   │   ├── fs-access.ts           # File System Access API 與 OPFS 暫存封裝
+│   │   ├── settings-io.ts         # 設定檔 JSON 匯入／匯出驗證
+│   │   ├── hls/                   # HLS 解析、TS/fMP4 解封裝與串流式 MP4 封裝引擎
+│   │   └── dash/                  # MPEG-DASH (.mpd) 解析、sidx 讀取與下載整合
 │   ├── sidepanel/
 │   │   ├── App.vue                # 側邊欄主介面
 │   │   ├── stores/                # Pinia 狀態管理（mediaStore / downloadStore）
@@ -162,6 +165,8 @@ downloader-extension/
 | `storage` | 透過 `sync` / `local` / `session` 保存偏好設定、篩選預設集與下載佇列狀態 |
 | `sidePanel` | 點擊工具列圖示時開啟常駐側邊欄操作介面 |
 | `notifications` | 於批次下載完成或失敗時顯示可選的桌面通知 |
+| `webRequest` | 以唯讀觀察模式嗅探分頁播放的 HLS（`.m3u8`）與 MPEG-DASH（`.mpd`）串流清單 |
+| `declarativeNetRequest` | 僅針對擴充功能自身發起的串流分片下載請求附加來源頁 `Referer` / `Origin`，避免防盜鏈導致下載失敗 |
 | `<all_urls>` | 支援於任意使用者造訪的網站與多個已開啟分頁中按需掃描媒體資源 |
 
 ---
@@ -169,5 +174,5 @@ downloader-extension/
 ## 已知限制
 
 - 受瀏覽器安全政策限制，無法掃描 `chrome://`、`chrome-extension://`、`about:`、`edge://` 及 Chrome Web Store 頁面。
-- `blob:`（MSE）、HLS（`.m3u8`）、DASH（`.mpd`）與 DRM 受保護串流無法直接下載，介面會明確標示為受限媒體。
+- 支援無 DRM 保護之 HLS（`.m3u8`，含 MPEG-TS / fMP4 / AES-128）與 MPEG-DASH（`.mpd`，含 fMP4 `SegmentTemplate` / `SegmentList` / `SegmentBase + sidx` 與音視訊分離合併）；DRM 加密串流、即時直播串流、僅提供 WebM 的 DASH 串流以及未偵測到清單的 `blob:` 來源無法下載，介面會明確提示。
 - 標準下載模式受 Chrome `downloads` API 沙箱規範，僅支援寫入瀏覽器預設下載目錄下的相對子資料夾；如需儲存至電腦任意位置，請切換至進階本機資料夾模式。

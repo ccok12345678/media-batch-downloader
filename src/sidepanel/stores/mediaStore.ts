@@ -42,7 +42,14 @@ import {
   streamUrlToLocalDirectory,
 } from '@/shared/fs-access';
 import { probeHlsPlaylist, type HlsProbeResult } from '@/shared/hls/hls-downloader';
-import { extractDomain, extractFilenameAndExt, hashString, isHlsUrl } from '@/shared/url-utils';
+import { probeDashManifest } from '@/shared/dash/dash-downloader';
+import {
+  detectStreamType,
+  extractDomain,
+  extractFilenameAndExt,
+  hashString,
+  resolveStreamReferer,
+} from '@/shared/url-utils';
 import { sendRuntimeMessage } from '../utils/runtime';
 import { useDownloadStore } from './downloadStore';
 
@@ -681,8 +688,12 @@ export const useMediaStore = defineStore('media', () => {
     selectedMediaIds.value = next;
   }
 
+  function getStreamType(item: MediaItem): 'hls' | 'dash' | undefined {
+    return item.streamType ?? detectStreamType(item.url, item.mimeType);
+  }
+
   function isHlsMediaItem(item: MediaItem): boolean {
-    return item.streamType === 'hls' || isHlsUrl(item.url, item.mimeType);
+    return Boolean(getStreamType(item));
   }
 
   function setSelectedHlsVariant(itemId: string, variantUri: string): void {
@@ -695,6 +706,8 @@ export const useMediaStore = defineStore('media', () => {
   async function inspectHlsVariants(item: MediaItem): Promise<HlsProbeResult | null> {
     const existing = hlsProbeMap.value[item.id];
     if (existing?.loading) return null;
+
+    const streamType = getStreamType(item) ?? 'hls';
 
     hlsProbeMap.value = {
       ...hlsProbeMap.value,
@@ -716,7 +729,10 @@ export const useMediaStore = defineStore('media', () => {
         ruleInstalled = true;
       }
 
-      const result = await probeHlsPlaylist(item.url);
+      const result =
+        streamType === 'dash'
+          ? await probeDashManifest(item.url)
+          : await probeHlsPlaylist(item.url);
       hlsProbeMap.value = {
         ...hlsProbeMap.value,
         [item.id]: { loading: false, result },
@@ -734,7 +750,7 @@ export const useMediaStore = defineStore('media', () => {
         ...hlsProbeMap.value,
         [item.id]: { loading: false, error: msg },
       };
-      showToast('error', `解析 HLS 清單失敗：${msg}`);
+      showToast('error', `解析 ${streamType === 'dash' ? 'DASH' : 'HLS'} 清單失敗：${msg}`);
       return null;
     } finally {
       if (ruleInstalled) {
@@ -777,13 +793,18 @@ export const useMediaStore = defineStore('media', () => {
         for (const stream of capturedList) {
           if (!stream?.url || existingUrls.has(stream.url)) continue;
           existingUrls.add(stream.url);
+          const streamType =
+            stream.streamType ?? detectStreamType(stream.url, stream.mimeType) ?? 'hls';
+          const defaultExt = streamType === 'dash' ? 'mpd' : 'm3u8';
+          const defaultMime =
+            streamType === 'dash' ? 'application/dash+xml' : 'application/vnd.apple.mpegurl';
           const { filename, ext } = extractFilenameAndExt(stream.url, stream.mimeType);
           newItems.push({
             id: hashString(stream.url),
             url: stream.url,
             type: 'video',
-            ext: ext || 'm3u8',
-            mimeType: stream.mimeType || 'application/vnd.apple.mpegurl',
+            ext: ext || defaultExt,
+            mimeType: stream.mimeType || defaultMime,
             originalFilename: filename,
             width: domVideo?.width,
             height: domVideo?.height,
@@ -792,9 +813,9 @@ export const useMediaStore = defineStore('media', () => {
             primaryTabUrl: tabRecord?.url || stream.initiator || '',
             domain: extractDomain(stream.url),
             previewUrl: domVideo?.previewUrl,
-            sourceTag: 'webrequest-hls',
-            streamType: 'hls',
-            hlsReferer: tabRecord?.url || stream.initiator,
+            sourceTag: streamType === 'dash' ? 'webrequest-dash' : 'webrequest-hls',
+            streamType,
+            hlsReferer: resolveStreamReferer(tabRecord?.url, stream.initiator),
             restricted: false,
           });
         }
@@ -802,7 +823,10 @@ export const useMediaStore = defineStore('media', () => {
 
       if (newItems.length > 0) {
         items.value = [...newItems, ...items.value];
-        showToast('ok', `偵測到 ${newItems.length} 個新的 HLS 串流（可直接合併下載為 MP4）`);
+        const hasHls = newItems.some((i) => i.streamType === 'hls');
+        const hasDash = newItems.some((i) => i.streamType === 'dash');
+        const label = hasHls && hasDash ? 'HLS / DASH' : hasDash ? 'DASH' : 'HLS';
+        showToast('ok', `偵測到 ${newItems.length} 個新的 ${label} 串流（可直接合併下載為 MP4）`);
       }
     };
     chrome.storage.onChanged.addListener(hlsStorageListener);
@@ -829,8 +853,9 @@ export const useMediaStore = defineStore('media', () => {
     );
     const targetPath = singlePlan.entries[0]?.targetRelativePath || `${item.originalFilename}.mp4`;
 
-    // Frontend HLS download + MP4 remux path
-    if (isHlsMediaItem(item)) {
+    // Frontend HLS / DASH download + MP4 remux path
+    const streamType = getStreamType(item);
+    if (streamType) {
       const downloadStore = useDownloadStore();
       downloadStore.enqueueHlsDownload({
         mediaId: item.id,
@@ -838,6 +863,7 @@ export const useMediaStore = defineStore('media', () => {
         targetRelativePath: targetPath,
         conflictAction: locationConfig.value.conflictAction,
         sourceTabId: item.sourceTabIds[0],
+        streamType,
         hlsReferer: item.hlsReferer || item.primaryTabUrl,
         variantUri: selectedHlsVariant.value[item.id],
         saveAs,
@@ -846,7 +872,8 @@ export const useMediaStore = defineStore('media', () => {
       if (locationConfig.value.subdir.trim()) {
         recentSubdirs.value = await recordRecentSubdir(locationConfig.value.subdir);
       }
-      showToast('ok', `已排入 HLS 合併下載：${singlePlan.entries[0]?.targetFilename || targetPath}（可在「進度」檢視）`);
+      const label = streamType === 'dash' ? 'DASH' : 'HLS';
+      showToast('ok', `已排入 ${label} 合併下載：${singlePlan.entries[0]?.targetFilename || targetPath}（可在「進度」檢視）`);
       return;
     }
 
@@ -935,6 +962,7 @@ export const useMediaStore = defineStore('media', () => {
               targetRelativePath,
               conflictAction: locationConfig.value.conflictAction,
               sourceTabId: item.sourceTabIds[0],
+              streamType: getStreamType(item) ?? 'hls',
               hlsReferer: item.hlsReferer || item.primaryTabUrl,
               variantUri: selectedHlsVariant.value[item.id],
               localDirHandle: dirHandle,
@@ -975,10 +1003,10 @@ export const useMediaStore = defineStore('media', () => {
             failed > 0 ? 'error' : 'ok',
             failed > 0
               ? `本機資料夾寫入完成：成功 ${completed}、失敗 ${failed}`
-              : `已將 ${completed} 個檔案寫入「${dirHandle.name}」${hlsTargets.length > 0 ? `，並排入 ${hlsTargets.length} 個 HLS 合併任務` : ''}`
+              : `已將 ${completed} 個檔案寫入「${dirHandle.name}」${hlsTargets.length > 0 ? `，並排入 ${hlsTargets.length} 個串流合併任務` : ''}`
           );
         } else if (hlsTargets.length > 0) {
-          showToast('ok', `已排入 ${hlsTargets.length} 個 HLS 合併寫入至「${dirHandle.name}」`);
+          showToast('ok', `已排入 ${hlsTargets.length} 個串流合併寫入至「${dirHandle.name}」`);
         }
 
         return hlsTargets.length > 0;
@@ -992,6 +1020,7 @@ export const useMediaStore = defineStore('media', () => {
             targetRelativePath,
             conflictAction: locationConfig.value.conflictAction,
             sourceTabId: item.sourceTabIds[0],
+            streamType: getStreamType(item) ?? 'hls',
             hlsReferer: item.hlsReferer || item.primaryTabUrl,
             variantUri: selectedHlsVariant.value[item.id],
           }))
@@ -1011,12 +1040,15 @@ export const useMediaStore = defineStore('media', () => {
       if (locationConfig.value.subdir.trim()) {
         recentSubdirs.value = await recordRecentSubdir(locationConfig.value.subdir);
       }
+      const hasHlsTarget = hlsTargets.some(({ item }) => getStreamType(item) === 'hls');
+      const hasDashTarget = hlsTargets.some(({ item }) => getStreamType(item) === 'dash');
+      const streamLabel = hasHlsTarget && hasDashTarget ? '串流' : hasDashTarget ? 'DASH' : 'HLS';
       showToast(
         'ok',
         hlsTargets.length > 0 && regularItems.length > 0
-          ? `已排入 ${regularItems.length} 個檔案與 ${hlsTargets.length} 個 HLS 合併任務`
+          ? `已排入 ${regularItems.length} 個檔案與 ${hlsTargets.length} 個 ${streamLabel} 合併任務`
           : hlsTargets.length > 0
-            ? `已排入 ${hlsTargets.length} 個 HLS → MP4 合併下載任務`
+            ? `已排入 ${hlsTargets.length} 個 ${streamLabel} → MP4 合併下載任務`
             : `已排入 ${regularItems.length} 個下載項目`
       );
       return true;

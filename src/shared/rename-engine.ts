@@ -119,7 +119,13 @@ interface TokenContext {
 }
 
 function resolveEffectiveOutputExt(item: MediaItem): string {
-  if (item.streamType === 'hls' || item.ext.toLowerCase() === 'm3u8') {
+  const lowerExt = item.ext.toLowerCase();
+  if (
+    item.streamType === 'hls' ||
+    item.streamType === 'dash' ||
+    lowerExt === 'm3u8' ||
+    lowerExt === 'mpd'
+  ) {
     return 'mp4';
   }
   return item.ext;

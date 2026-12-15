@@ -9,6 +9,8 @@ type HlsStreamCacheMap = Record<string, CapturedHlsStream[]>;
 
 const HLS_MIME_REGEX = /(application|audio)\/(vnd\.apple\.mpegurl|x-mpegurl|mpegurl)/i;
 const HLS_URL_REGEX = /(?:^|[/?&=#])[^/?#]*\.m3u8(?:$|[?&#])|[?&](?:format|type|ext)=m3u8(?:$|&)/i;
+const DASH_MIME_REGEX = /application\/dash\+xml/i;
+const DASH_URL_REGEX = /(?:^|[/?&=#])[^/?#]*\.mpd(?:$|[?&#])|[?&](?:format|type|ext)=mpd(?:$|&)/i;
 
 let writeChain: Promise<unknown> = Promise.resolve();
 
@@ -36,6 +38,36 @@ export function isHlsNetworkRequest(url: string, contentType?: string): boolean 
     // fallback to regex
   }
   return HLS_URL_REGEX.test(url);
+}
+
+export function isDashNetworkRequest(url: string, contentType?: string): boolean {
+  if (!url) return false;
+  const lower = url.toLowerCase();
+  if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
+    return false;
+  }
+  if (contentType && DASH_MIME_REGEX.test(contentType)) {
+    return true;
+  }
+  try {
+    const parsed = new URL(url);
+    if (parsed.pathname.toLowerCase().endsWith('.mpd')) {
+      return true;
+    }
+  } catch {
+    // fallback to regex
+  }
+  return DASH_URL_REGEX.test(url);
+}
+
+/** Classifies a network request as an HLS or DASH manifest, if it is one. */
+export function detectStreamNetworkRequest(
+  url: string,
+  contentType?: string
+): 'hls' | 'dash' | undefined {
+  if (isHlsNetworkRequest(url, contentType)) return 'hls';
+  if (isDashNetworkRequest(url, contentType)) return 'dash';
+  return undefined;
 }
 
 async function readStreamCache(): Promise<HlsStreamCacheMap> {
@@ -78,6 +110,7 @@ export function recordCapturedHlsStream(params: {
   url: string;
   initiator?: string;
   mimeType?: string;
+  streamType?: 'hls' | 'dash';
 }): Promise<void> {
   if (params.tabId < 0 || !params.url) return Promise.resolve();
 
@@ -88,11 +121,16 @@ export function recordCapturedHlsStream(params: {
     const list = Array.isArray(cache[key]) ? [...cache[key]] : [];
 
     const existingIdx = list.findIndex((item) => item.url === normalized);
+    const streamType = params.streamType || list[existingIdx]?.streamType || 'hls';
     const entry: CapturedHlsStream = {
       url: normalized,
       tabId: params.tabId,
+      streamType,
       initiator: params.initiator || list[existingIdx]?.initiator,
-      mimeType: params.mimeType || list[existingIdx]?.mimeType || 'application/vnd.apple.mpegurl',
+      mimeType:
+        params.mimeType ||
+        list[existingIdx]?.mimeType ||
+        (streamType === 'dash' ? 'application/dash+xml' : 'application/vnd.apple.mpegurl'),
       capturedAt: Date.now(),
     };
 
@@ -128,7 +166,7 @@ export function clearCapturedHlsStreamsForTab(tabId: number): Promise<void> {
 
 /**
  * Installs a temporary session DNR rule affecting ONLY extension-origin fetches (tabIds: [-1])
- * so HLS playlist/key/segment requests include the source page's Referer & Origin headers.
+ * so HLS / DASH manifest, key and segment requests include the source page's Referer & Origin headers.
  */
 export async function setHlsRefererRule(params: {
   ruleId: number;

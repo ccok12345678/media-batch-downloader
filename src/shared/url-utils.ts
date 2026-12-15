@@ -30,8 +30,9 @@ export const VIDEO_EXTENSIONS = new Set([
 ]);
 
 export const HLS_EXTENSIONS = new Set(['m3u8']);
+export const DASH_EXTENSIONS = new Set(['mpd']);
 export const STREAM_EXTENSIONS = new Set(['m3u8', 'mpd']);
-export const RESTRICTED_STREAM_EXTENSIONS = new Set(['mpd']);
+export const RESTRICTED_STREAM_EXTENSIONS = new Set<string>();
 
 const MIME_TO_EXT: Record<string, string> = {
   'image/jpeg': 'jpg',
@@ -57,6 +58,7 @@ const MIME_TO_EXT: Record<string, string> = {
   'audio/mpegurl': 'm3u8',
   'audio/x-mpegurl': 'm3u8',
   'application/mpegurl': 'm3u8',
+  'application/dash+xml': 'mpd',
 };
 
 const UNSCANNABLE_PREFIXES = [
@@ -243,6 +245,24 @@ export function isHlsUrl(url: string, mimeType?: string): boolean {
   return /\.m3u8(?:[?#]|$)/i.test(url);
 }
 
+export function isDashUrl(url: string, mimeType?: string): boolean {
+  if (!url) return false;
+  if (mimeType && /dash\+xml/i.test(mimeType)) return true;
+  if (url.startsWith('blob:') || url.startsWith('data:')) return false;
+  const { ext } = extractFilenameAndExt(url, mimeType);
+  if (DASH_EXTENSIONS.has(ext.toLowerCase())) return true;
+  return /\.mpd(?:[?#]|$)/i.test(url);
+}
+
+export type StreamManifestType = 'hls' | 'dash';
+
+/** Returns the adaptive streaming manifest type (HLS / DASH) of a URL, if any. */
+export function detectStreamType(url: string, mimeType?: string): StreamManifestType | undefined {
+  if (isHlsUrl(url, mimeType)) return 'hls';
+  if (isDashUrl(url, mimeType)) return 'dash';
+  return undefined;
+}
+
 export function detectMediaRestriction(url: string, ext?: string): {
   restricted: boolean;
   reason?: string;
@@ -250,7 +270,7 @@ export function detectMediaRestriction(url: string, ext?: string): {
   if (url.startsWith('blob:')) {
     return {
       restricted: true,
-      reason: 'Blob 媒體，無法直接下載（若為 HLS 串流請播放影片以偵測 .m3u8）',
+      reason: 'Blob 媒體，無法直接下載（若為 HLS / DASH 串流請播放影片以偵測 .m3u8 / .mpd）',
     };
   }
   const normalizedExt = (ext || extractFilenameAndExt(url).ext).toLowerCase();
@@ -266,7 +286,7 @@ export function detectMediaRestriction(url: string, ext?: string): {
 export function inferMediaTypeFromExt(ext: string): MediaType | null {
   const lower = ext.toLowerCase();
   if (IMAGE_EXTENSIONS.has(lower)) return 'image';
-  if (VIDEO_EXTENSIONS.has(lower) || HLS_EXTENSIONS.has(lower)) return 'video';
+  if (VIDEO_EXTENSIONS.has(lower) || STREAM_EXTENSIONS.has(lower)) return 'video';
   return null;
 }
 
@@ -308,4 +328,39 @@ export function hashString(input: string): string {
     hash = Math.imul(hash, 0x01000193);
   }
   return `m_${(hash >>> 0).toString(36)}_${input.length.toString(36)}`;
+}
+
+/**
+ * Picks the best Referer URL for a sniffed HLS/DASH stream:
+ * - Same-origin requests use the full tab URL (preserving path).
+ * - Cross-origin iframe requests use the iframe's initiator origin (`https://player.example/`),
+ *   matching the Referer/Origin headers the browser actually sent.
+ */
+export function resolveStreamReferer(tabUrl?: string, initiator?: string): string | undefined {
+  let initUrl: URL | null = null;
+  if (initiator && /^https?:\/\//i.test(initiator)) {
+    try {
+      initUrl = new URL(initiator);
+    } catch {
+      initUrl = null;
+    }
+  }
+
+  let pageUrl: URL | null = null;
+  if (tabUrl && /^https?:\/\//i.test(tabUrl)) {
+    try {
+      pageUrl = new URL(tabUrl);
+    } catch {
+      pageUrl = null;
+    }
+  }
+
+  if (initUrl) {
+    if (pageUrl && pageUrl.origin === initUrl.origin) {
+      return tabUrl;
+    }
+    return `${initUrl.origin}/`;
+  }
+
+  return tabUrl || undefined;
 }

@@ -2,13 +2,16 @@ import { describe, expect, it } from 'vitest';
 import {
   checkTabScannable,
   detectMediaRestriction,
+  detectStreamType,
   extractDomain,
   extractFilenameAndExt,
   hashString,
+  isDashUrl,
   isHlsUrl,
   normalizeUrl,
   parseBestSrcsetUrl,
   resolveAbsoluteUrl,
+  resolveStreamReferer,
 } from '@/shared/url-utils';
 
 describe('url-utils', () => {
@@ -71,12 +74,17 @@ describe('url-utils', () => {
     expect(checkTabScannable('https://unsplash.com/photos/123').scannable).toBe(true);
   });
 
-  it('flags blob and DASH manifest URLs as restricted while allowing HLS m3u8 streams', () => {
+  it('flags blob URLs as restricted while allowing HLS m3u8 and DASH mpd streams', () => {
     expect(detectMediaRestriction('blob:https://example.com/abc-123').restricted).toBe(true);
     expect(detectMediaRestriction('https://cdn.example.com/live/stream.m3u8').restricted).toBe(false);
     expect(isHlsUrl('https://cdn.example.com/live/stream.m3u8?token=abc')).toBe(true);
     expect(isHlsUrl('https://cdn.example.com/playlist', 'application/vnd.apple.mpegurl')).toBe(true);
-    expect(detectMediaRestriction('https://cdn.example.com/vod/manifest.mpd').restricted).toBe(true);
+    expect(detectMediaRestriction('https://cdn.example.com/vod/manifest.mpd').restricted).toBe(false);
+    expect(isDashUrl('https://cdn.example.com/vod/manifest.mpd?token=xyz')).toBe(true);
+    expect(isDashUrl('https://cdn.example.com/manifest', 'application/dash+xml')).toBe(true);
+    expect(detectStreamType('https://cdn.example.com/vod/manifest.mpd')).toBe('dash');
+    expect(detectStreamType('https://cdn.example.com/live/stream.m3u8')).toBe('hls');
+    expect(detectStreamType('https://cdn.example.com/clip.mp4')).toBeUndefined();
     expect(detectMediaRestriction('https://cdn.example.com/clip.mp4').restricted).toBe(false);
   });
 
@@ -86,6 +94,21 @@ describe('url-utils', () => {
     expect(hashString('https://example.com/a.jpg')).toBe(hashString('https://example.com/a.jpg'));
     expect(hashString('https://example.com/a.jpg')).not.toBe(
       hashString('https://example.com/b.jpg')
+    );
+  });
+
+  it('resolves stream Referer preserving same-origin tab path and preferring cross-origin iframe initiator', () => {
+    expect(
+      resolveStreamReferer('https://site.example/watch/123', 'https://site.example')
+    ).toBe('https://site.example/watch/123');
+    expect(
+      resolveStreamReferer('https://site.example/watch/123', 'https://embed.player.test')
+    ).toBe('https://embed.player.test/');
+    expect(resolveStreamReferer('https://site.example/watch/123', undefined)).toBe(
+      'https://site.example/watch/123'
+    );
+    expect(resolveStreamReferer(undefined, 'https://embed.player.test')).toBe(
+      'https://embed.player.test/'
     );
   });
 });
