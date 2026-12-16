@@ -52,7 +52,7 @@ async function handleScan(forceRefresh = false): Promise<void> {
 <template>
   <section class="shrink-0 border-b border-line-subtle bg-surface-1/80">
     <!-- Top Compact Scan Bar -->
-    <div class="px-3 py-2 flex items-center justify-between gap-2">
+    <div class="scan-row px-3 pt-3 pb-2 flex flex-wrap items-center justify-between gap-2">
       <div class="seg-track">
         <button
           type="button"
@@ -61,7 +61,7 @@ async function handleScan(forceRefresh = false): Promise<void> {
           :aria-pressed="mediaStore.scanMode === 'current'"
           @click="switchMode('current')"
         >
-          當前分頁
+          <span class="i-lucide-panel-top" />當前分頁
         </button>
         <button
           type="button"
@@ -70,7 +70,7 @@ async function handleScan(forceRefresh = false): Promise<void> {
           :aria-pressed="mediaStore.scanMode === 'multi'"
           @click="switchMode('multi')"
         >
-          <span>多分頁</span>
+          <span class="i-lucide-panels-top-left" /><span>多分頁</span>
           <span
             v-if="mediaStore.scanMode === 'multi'"
             class="font-mono text-[10px] font-semibold px-1.5 rounded bg-accent/20 text-accent"
@@ -99,7 +99,7 @@ async function handleScan(forceRefresh = false): Promise<void> {
 
         <button
           type="button"
-          class="btn-primary py-1.5 px-3"
+          class="btn-primary py-1.5 px-4"
           :disabled="mediaStore.isScanning"
           @click="handleScan(false)"
         >
@@ -125,7 +125,7 @@ async function handleScan(forceRefresh = false): Promise<void> {
     </div>
 
     <!-- Current Target Summary Line -->
-    <div class="px-3 pb-2 flex items-center justify-between gap-2 text-xs text-ink-muted">
+    <div class="px-3 pb-2.5 flex items-center justify-between gap-2 text-xs text-ink-muted">
       <div class="flex items-center gap-1.5 min-w-0">
         <span class="i-lucide-globe text-xs text-ink-muted shrink-0" />
         <span
@@ -140,9 +140,9 @@ async function handleScan(forceRefresh = false): Promise<void> {
         </span>
       </div>
       <span
-        class="font-mono text-[11px] font-medium tabular-nums shrink-0 px-1.5 py-0.5 rounded bg-canvas border border-line-subtle text-ink-secondary"
+        class="tabular-nums shrink-0 text-ink-muted"
       >
-        {{ mediaStore.filteredItems.length }}/{{ mediaStore.items.length }}
+        {{ mediaStore.filteredItems.length }} / {{ mediaStore.items.length }} 項
       </span>
     </div>
 
@@ -274,6 +274,7 @@ async function handleScan(forceRefresh = false): Promise<void> {
           <input
             type="checkbox"
             class="mt-0.5 w-3.5 h-3.5 accent-accent cursor-pointer shrink-0"
+            :aria-label="tab.title"
             :disabled="!tab.scannable"
             :checked="mediaStore.selectedTabIds.includes(tab.id)"
             @change="mediaStore.toggleSelectedTab(tab.id)"
@@ -293,7 +294,7 @@ async function handleScan(forceRefresh = false): Promise<void> {
                 v-if="tab.active"
                 class="text-[10px] font-mono font-semibold px-1.5 rounded bg-info/18 text-info border border-info/35 shrink-0"
               >
-                ACTIVE
+                使用中
               </span>
               <span
                 v-else-if="tab.discarded"

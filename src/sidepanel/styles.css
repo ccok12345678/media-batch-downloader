@@ -8,15 +8,15 @@ body,
   height: 100%;
   margin: 0;
   padding: 0;
-  background-color: #0c0f14;
+  background-color: #101114;
   color: #f5f7fa;
-  font-size: 13px;
+  font-size: 16px;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
 
 select option {
-  background-color: #141922;
+  background-color: #181a1f;
   color: #f5f7fa;
 }
 
@@ -27,26 +27,26 @@ select option {
 }
 
 ::-webkit-scrollbar-track {
-  background: #0c0f14;
+  background: #101114;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #3d4b64;
+  background: #464b56;
   border-radius: 999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #566785;
+  background: #606674;
 }
 
 /* Checkerboard backdrop for transparent images */
 .media-checkerboard {
-  background-color: #121720;
+  background-color: #17181c;
   background-image:
-    linear-gradient(45deg, #1c2432 25%, transparent 25%),
-    linear-gradient(-45deg, #1c2432 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, #1c2432 75%),
-    linear-gradient(-45deg, transparent 75%, #1c2432 75%);
+    linear-gradient(45deg, #202228 25%, transparent 25%),
+    linear-gradient(-45deg, #202228 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #202228 75%),
+    linear-gradient(-45deg, transparent 75%, #202228 75%);
   background-size: 14px 14px;
   background-position: 0 0, 0 7px, 7px -7px, -7px 0;
 }
@@ -73,5 +73,161 @@ dialog::backdrop {
   select:focus-visible {
     outline: 2px solid Highlight;
     outline-offset: 2px;
+  }
+}
+
+body, #app {
+  font-size: 13px;
+}
+
+:focus-visible {
+  outline: 2px solid #ffac86;
+  outline-offset: 2px;
+}
+
+.brand-mark {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 31px;
+  height: 31px;
+  color: #251810;
+  background: linear-gradient(145deg, #ffb57c, #ff703c);
+  border-radius: 9px;
+  font-size: 18px;
+}
+
+main {
+  overflow: auto;
+}
+
+.scan-controls {
+  flex: 0 1 auto;
+  min-height: 82px;
+  max-height: 49vh;
+  overflow: auto;
+}
+
+.seg-btn, .btn-primary, .btn-secondary {
+  white-space: nowrap;
+  min-height: 28px;
+}
+
+.btn-primary:disabled {
+  opacity: 1;
+  background: #35373e;
+  border-color: transparent;
+  color: #aaafba;
+}
+
+.type-tabs {
+  display: flex;
+  gap: 12px;
+}
+
+.type-tabs .seg-btn {
+  position: relative;
+  background: none;
+  padding-inline: 0;
+  border: none;
+  color: #aeb3bf;
+}
+
+.type-tabs .seg-btn:hover, .type-tabs .seg-btn-active {
+  color: #ff986d;
+}
+
+.type-tabs .seg-btn-active::after {
+  content: '';
+  position: absolute;
+  inset: auto 0 -2px;
+  height: 2px;
+  border-radius: 2px;
+  background: currentColor;
+}
+
+.empty-state {
+  min-height: 100%;
+  padding-block: 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  text-align: center;
+  color: #a1a7b4;
+  font-size: 12px;
+  line-height: 1.8;
+}
+
+.empty-state p:first-of-type {
+  font-size: 15px;
+  font-weight: 600;
+  color: #f6f7fa;
+}
+
+.media-card:has([aria-checked=true]) {
+  background: #29201e;
+}
+
+.media-card [role=checkbox] {
+  width: 20px;
+  height: 20px;
+}
+
+.media-checkerboard > .i-lucide-image-off {
+  width: 50%;
+  height: 50%;
+  max-width: 24px;
+  max-height: 24px;
+}
+
+.media-card .btn-secondary {
+  min-height: 25px;
+  color: #ff986d;
+  border-color: transparent;
+}
+
+.batch-actions {
+  box-shadow: 0 -6px 18px #0002;
+}
+
+.input-field {
+  min-width: 0;
+}
+
+.queue-actions button:nth-child(-n+3) {
+  flex: 1;
+}
+
+@media (max-width: 390px) {
+  .scan-row .seg-btn > [class*="i-lucide"],
+  .scan-row .btn-secondary > [class*="i-lucide-layers"] {
+    display: none;
+  }
+
+  .scan-row button, .batch-actions button {
+    padding-inline: 7px;
+  }
+}
+
+@media (max-width: 345px) {
+  .seg-btn, .batch-actions button, .scan-row button {
+    padding-inline: 5px;
+  }
+
+  .type-tabs {
+    gap: 7px;
+  }
+
+  .batch-actions button > .i-lucide-folder-pen {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after {
+    transition-duration: 0s !important;
+    animation-duration: 0s !important;
   }
 }

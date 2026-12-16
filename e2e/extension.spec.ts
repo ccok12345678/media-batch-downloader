@@ -141,8 +141,9 @@ test.describe('Media Batch Downloader MV3 Extension E2E', () => {
       const panelErrors: string[] = [];
       panelPage.on('pageerror', (err) => panelErrors.push(err.message));
 
+      await panelPage.setViewportSize({ width: 320, height: 600 });
       await panelPage.goto(`chrome-extension://${extensionId}/sidepanel/index.html`);
-      await expect(panelPage.getByText('MEDIA BATCH')).toBeVisible();
+      await expect(panelPage.getByRole('heading', { name: 'MEDIA BATCH', exact: true })).toBeVisible();
 
       // Switch to Multi-Tab mode, select the E2E Media Gallery tab, and scan
       await panelPage.getByRole('button', { name: /多分頁/ }).click();
@@ -161,6 +162,16 @@ test.describe('Media Batch Downloader MV3 Extension E2E', () => {
       await expect(panelPage.getByText('bg-texture', { exact: true })).toBeVisible();
       await expect(panelPage.getByText('sample-clip', { exact: true })).toBeVisible();
 
+      // Keyboard selection persists across grid and list layouts.
+      const photo = panelPage.getByRole('checkbox', { name: '選取 photo-hd' });
+      await photo.press('Space');
+      await expect(photo).toBeChecked();
+      await panelPage.getByRole('button', { name: '列表檢視' }).click();
+      await expect(photo).toBeChecked();
+      await photo.uncheck();
+      await panelPage.getByRole('button', { name: '格狀檢視' }).click();
+      await expect(photo).not.toBeChecked();
+
       // Filter to videos only
       await panelPage.getByRole('button', { name: /影片 \(1\)/ }).click();
       await expect(panelPage.getByText('sample-clip', { exact: true })).toBeVisible();
@@ -177,6 +188,7 @@ test.describe('Media Batch Downloader MV3 Extension E2E', () => {
 
       // Enable batch rename & open preview modal
       await panelPage.getByLabel('啟用批次命名規則').check();
+      await expect(panelPage.getByRole('button', { name: /開始下載/ })).toBeInViewport({ ratio: 1 });
       await panelPage.getByRole('button', { name: /預覽檔名/ }).click();
       await expect(panelPage.getByText('批次輸出路徑與檔名預覽')).toBeVisible();
       await panelPage.getByRole('button', { name: '關閉', exact: true }).click();

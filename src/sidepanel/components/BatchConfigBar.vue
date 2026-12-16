@@ -59,11 +59,11 @@ async function handleStartBatch(): Promise<void> {
     <!-- Collapsible Batch Path & Rename Config Drawer -->
     <div
       v-if="showConfigDrawer"
-      class="px-3 py-3 border-b border-line-subtle bg-canvas/90 space-y-3 max-h-76 overflow-y-auto"
+      class="px-3 py-3 border-b border-line-subtle bg-canvas/90 space-y-3 max-h-[36vh] overflow-y-auto"
     >
       <!-- Download Target Mode Switcher (Standard Chrome Downloads vs Local FS Access) -->
       <div v-if="mediaStore.localFsSupported" class="space-y-2">
-        <div class="flex items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
           <span class="text-xs font-medium text-ink-primary">下載寫入模式</span>
           <div class="seg-track">
             <button
@@ -127,7 +127,7 @@ async function handleStartBatch(): Promise<void> {
 
       <!-- One-time Download Subdir Override -->
       <div class="space-y-1.5">
-        <div class="flex items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
           <label for="batch-subdir-input" class="text-xs font-medium text-ink-primary flex items-center gap-1.5">
             <span class="i-lucide-folder text-xs text-accent" />
             <span>本次下載子資料夾</span>
@@ -198,7 +198,7 @@ async function handleStartBatch(): Promise<void> {
 
       <!-- Batch Rename Section -->
       <div class="pt-2.5 border-t border-line-subtle space-y-2">
-        <div class="flex items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
           <label class="flex items-center gap-1.5 text-xs font-medium text-ink-primary cursor-pointer">
             <input
               v-model="mediaStore.renameConfig.enabled"
@@ -342,8 +342,8 @@ async function handleStartBatch(): Promise<void> {
     </div>
 
     <!-- Primary Fixed Bottom Bar -->
-    <div class="px-3 py-2 flex items-center justify-between gap-2">
-      <div class="flex items-center gap-1.5 min-w-0">
+    <div class="batch-actions px-3 py-3 flex flex-wrap items-center justify-between gap-1">
+      <div class="flex items-center gap-1 min-w-0">
         <button
           type="button"
           class="btn-secondary px-2.5 py-1.5 text-xs"
@@ -377,7 +377,7 @@ async function handleStartBatch(): Promise<void> {
 
       <button
         type="button"
-        class="btn-primary py-1.5 px-3.5 shrink-0"
+        class="btn-primary flex-1 min-h-9 text-[13px] shrink-0"
         :disabled="mediaStore.selectedItems.length === 0 || mediaStore.isStartingBatch"
         @click="handleStartBatch"
       >
@@ -394,12 +394,13 @@ async function handleStartBatch(): Promise<void> {
     <!-- Native Accessible Rename Preview & Per-Item Override Dialog -->
     <dialog
       ref="previewDialogRef"
+      aria-labelledby="preview-title"
       class="w-[94vw] max-w-lg max-h-[82vh] rounded-xl bg-surface-1 text-ink-primary border border-line-strong p-0 shadow-2xl"
     >
       <div class="flex flex-col max-h-[82vh]">
         <header class="px-4 py-3 border-b border-line-subtle flex items-center justify-between gap-2">
           <div>
-            <h2 class="text-sm font-semibold text-ink-primary">批次輸出路徑與檔名預覽</h2>
+            <h2 id="preview-title" class="text-sm font-semibold text-ink-primary">批次輸出路徑與檔名預覽</h2>
             <p class="text-[11px] text-ink-muted mt-0.5">
               共 {{ mediaStore.renamePlan.entries.length }} 筆，可直接點擊下方欄位手動微調單筆檔名
             </p>

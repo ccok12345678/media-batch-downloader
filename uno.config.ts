@@ -18,7 +18,7 @@ export default defineConfig({
           box-sizing: border-box;
           border-width: 0;
           border-style: solid;
-          border-color: #2E394E;
+          border-color: #30333B;
         }
         html {
           line-height: 1.5;
@@ -72,32 +72,32 @@ export default defineConfig({
         }
         ::placeholder {
           opacity: 1;
-          color: #96A3BA;
+          color: #A1A7B4;
         }
       `,
     },
   ],
   theme: {
     colors: {
-      canvas: '#0C0F14',
+      canvas: '#101114',
       surface: {
-        1: '#141922',
-        2: '#1F2736',
-        3: '#2B364A',
+        1: '#181A1F',
+        2: '#24272E',
+        3: '#31353E',
       },
       line: {
-        subtle: '#2E394E',
-        strong: '#566785',
+        subtle: '#30333B',
+        strong: '#464B56',
       },
       ink: {
-        primary: '#F5F7FA',
-        secondary: '#C5CEDE',
-        muted: '#96A3BA',
+        primary: '#F6F7FA',
+        secondary: '#D0D3DB',
+        muted: '#A1A7B4',
       },
       accent: {
-        DEFAULT: '#FF5C28',
-        solid: '#D44110',
-        hover: '#E34D1B',
+        DEFAULT: '#FF9061',
+        solid: '#FF804B',
+        hover: '#FF996B',
         soft: 'rgba(255, 92, 40, 0.16)',
       },
       ok: '#34D399',
@@ -112,27 +112,27 @@ export default defineConfig({
   },
   shortcuts: {
     'btn-base':
-      'inline-flex items-center justify-center gap-1.5 rounded-md border border-transparent font-medium transition-colors duration-150 cursor-pointer select-none disabled:opacity-45 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
+      'inline-flex items-center justify-center gap-1.5 rounded-lg border border-transparent font-medium transition-colors duration-150 cursor-pointer select-none disabled:opacity-45 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
     'btn-primary':
-      'btn-base bg-accent-solid border-accent/40 text-white hover:bg-accent-hover px-3 py-1.5 text-xs font-semibold',
+      'btn-base bg-accent-solid border-accent/40 text-canvas enabled:hover:bg-accent-hover px-3 py-1.5 text-xs font-semibold',
     'btn-secondary':
       'btn-base bg-surface-2 text-ink-primary border-line-strong hover:bg-surface-3 hover:border-ink-muted px-2.5 py-1.5 text-xs',
     'btn-ghost':
       'btn-base bg-transparent text-ink-secondary hover:text-ink-primary hover:bg-surface-2 px-2 py-1 text-xs',
     'seg-track':
-      'inline-flex items-center gap-0.5 rounded-lg bg-canvas p-0.5 border border-line-strong/80',
+      'inline-flex items-center gap-0.5 rounded-lg bg-canvas p-0.5 border border-line-subtle',
     'seg-btn':
       'inline-flex items-center justify-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent',
-    'seg-btn-active': 'bg-surface-2 text-ink-primary border-line-strong shadow-sm',
+    'seg-btn-active': 'bg-surface-3 text-ink-primary border-transparent shadow-sm',
     'seg-btn-inactive':
       'bg-transparent text-ink-secondary border-transparent hover:text-ink-primary hover:bg-surface-1',
     'chip-btn':
       'inline-flex items-center justify-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent',
     'chip-inactive':
-      'bg-surface-1 border-line-strong/80 text-ink-secondary hover:border-ink-muted hover:text-ink-primary hover:bg-surface-2/80',
-    'chip-active': 'bg-accent/18 border-accent text-ink-primary font-semibold',
+      'bg-surface-2 border-transparent text-ink-secondary hover:border-ink-muted hover:text-ink-primary hover:bg-surface-2/80',
+    'chip-active': 'bg-accent/12 border-accent/60 text-accent font-semibold',
     'input-field':
       'w-full rounded-md bg-canvas border border-line-strong px-2.5 py-1.5 text-xs text-ink-primary placeholder:text-ink-muted hover:border-ink-muted focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25 transition-colors',
-    'panel-card': 'rounded-lg bg-surface-1 border border-line-subtle',
+    'panel-card': 'rounded-xl bg-surface-1 border border-line-subtle',
   },
 });

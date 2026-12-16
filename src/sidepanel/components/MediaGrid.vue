@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch, type ComponentPublicInstance } from 'vue';
 import { useVirtualizer } from '@tanstack/vue-virtual';
 import { useMediaStore } from '../stores/mediaStore';
+import MediaPreview from './MediaPreview.vue';
 import type { MediaItem } from '@/shared/types';
 
 const mediaStore = useMediaStore();
@@ -10,16 +11,21 @@ const qualityDialogRef = ref<HTMLDialogElement | null>(null);
 const qualityDialogItem = ref<MediaItem | null>(null);
 const containerInnerWidth = ref(336);
 
-const GRID_COLUMNS = 2;
+const GRID_MIN_CARD_WIDTH_PX = 168;
 const GRID_GAP_PX = 10; // gap-2.5
 const CONTAINER_HORIZONTAL_PADDING_PX = 24; // px-3 * 2
 const CARD_FOOTER_AND_GAP_PX = 76; // footer + borders + pb-2.5
 
 let resizeObserver: ResizeObserver | null = null;
 
+const gridColumns = computed(() => {
+  const available = containerInnerWidth.value + GRID_GAP_PX;
+  return Math.max(2, Math.floor(available / (GRID_MIN_CARD_WIDTH_PX + GRID_GAP_PX)));
+});
+
 const estimatedGridRowHeight = computed(() => {
   const innerWidth = Math.max(200, containerInnerWidth.value);
-  const colWidth = (innerWidth - GRID_GAP_PX * (GRID_COLUMNS - 1)) / GRID_COLUMNS;
+  const colWidth = (innerWidth - GRID_GAP_PX * (gridColumns.value - 1)) / gridColumns.value;
   const thumbHeight = colWidth * 0.75; // aspect-4/3
   return Math.ceil(thumbHeight + CARD_FOOTER_AND_GAP_PX);
 });
@@ -27,8 +33,8 @@ const estimatedGridRowHeight = computed(() => {
 const gridRows = computed<MediaItem[][]>(() => {
   const list = mediaStore.filteredItems;
   const rows: MediaItem[][] = [];
-  for (let i = 0; i < list.length; i += GRID_COLUMNS) {
-    rows.push(list.slice(i, i + GRID_COLUMNS));
+  for (let i = 0; i < list.length; i += gridColumns.value) {
+    rows.push(list.slice(i, i + gridColumns.value));
   }
   return rows;
 });
@@ -165,36 +171,36 @@ function selectVariantAndDownload(item: MediaItem, variantUri?: string): void {
 </script>
 
 <template>
-  <div class="flex-1 min-h-0 flex flex-col">
+  <div class="flex-1 min-h-26 flex flex-col">
     <!-- Selection & View Mode Sub-Toolbar -->
     <div
       v-if="mediaStore.items.length > 0"
-      class="shrink-0 px-3 py-1.5 border-b border-line-subtle bg-canvas flex items-center justify-between gap-2 text-xs"
+      class="shrink-0 flex-wrap px-3 py-1.5 border-b border-line-subtle bg-canvas flex items-center justify-between gap-2 text-xs"
     >
       <div class="flex items-center gap-1">
         <button
           type="button"
-          class="btn-ghost px-2 py-1 text-xs"
+          class="btn-ghost px-1.5 py-1 text-xs"
           @click="mediaStore.selectAllFiltered()"
         >
           全選
         </button>
         <button
           type="button"
-          class="btn-ghost px-2 py-1 text-xs"
+          class="btn-ghost px-1.5 py-1 text-xs"
           @click="mediaStore.invertFilteredSelection()"
         >
           反選
         </button>
         <button
           type="button"
-          class="btn-ghost px-2 py-1 text-xs text-ink-muted hover:text-ink-primary"
+          class="btn-ghost px-1.5 py-1 text-xs text-ink-muted hover:text-ink-primary"
           @click="mediaStore.clearSelection()"
         >
           取消
         </button>
         <span class="font-mono text-[11px] text-ink-muted pl-1 tabular-nums">
-          · 已選
+          已選
           <strong :class="mediaStore.selectedItems.length > 0 ? 'text-ink-primary font-semibold' : 'font-normal'">
             {{ mediaStore.selectedItems.length }}
           </strong>
@@ -241,19 +247,19 @@ function selectVariantAndDownload(item: MediaItem, variantUri?: string): void {
       <!-- Empty: No Media Found -->
       <div
         v-else-if="mediaStore.items.length === 0"
-        class="h-full flex flex-col items-center justify-center text-center text-ink-muted px-6 gap-2"
+        class="empty-state"
       >
-        <span class="i-lucide-image-off text-3xl opacity-50" />
+        <img src="/media-empty.svg" alt="" width="150" height="106" />
         <p class="text-xs text-ink-secondary font-medium">尚未偵測到可下載媒體</p>
         <p class="text-[11px] leading-relaxed">
-          切換至包含圖片或影片的分頁，或使用上方「多分頁」選擇多個分頁進行掃描。
+          在有圖片或影片的分頁按「掃描」，<br />或選擇「多分頁」一次掃描多個網頁。
         </p>
       </div>
 
       <!-- Empty: Filtered Out -->
       <div
         v-else-if="mediaStore.filteredItems.length === 0"
-        class="h-full flex flex-col items-center justify-center text-center text-ink-muted px-6 gap-2"
+        class="empty-state"
       >
         <span class="i-lucide-filter-x text-3xl opacity-50" />
         <p class="text-xs text-ink-secondary font-medium">沒有符合目前篩選條件的媒體</p>
@@ -275,13 +281,13 @@ function selectVariantAndDownload(item: MediaItem, variantUri?: string): void {
             :key="String(vRow.key)"
             :data-index="vRow.index"
             :ref="measureRowElement"
-            class="absolute top-0 left-0 w-full grid grid-cols-2 gap-2.5 pb-2.5"
-            :style="{ transform: `translateY(${vRow.start}px)` }"
+            class="absolute top-0 left-0 w-full grid gap-2.5 pb-2.5"
+            :style="{ transform: `translateY(${vRow.start}px)`, gridTemplateColumns: `repeat(${gridColumns}, minmax(0, 1fr))` }"
           >
             <article
               v-for="item in gridRows[vRow.index]"
               :key="item.id"
-              class="panel-card overflow-hidden flex flex-col group transition-colors cursor-pointer"
+              class="media-card panel-card overflow-hidden flex flex-col group transition-colors cursor-pointer"
               :class="
                 mediaStore.selectedMediaIds.has(item.id)
                   ? 'border-accent ring-1 ring-accent/40'
@@ -291,7 +297,7 @@ function selectVariantAndDownload(item: MediaItem, variantUri?: string): void {
             >
               <!-- Thumbnail -->
               <div class="relative aspect-4/3 media-checkerboard overflow-hidden flex items-center justify-center">
-                <img
+                <MediaPreview
                   v-if="item.previewUrl"
                   :src="item.previewUrl"
                   :alt="item.originalFilename"
@@ -304,18 +310,23 @@ function selectVariantAndDownload(item: MediaItem, variantUri?: string): void {
                 </div>
 
                 <!-- Selection Checkbox Indicator -->
-                <div
-                  class="absolute top-1.5 left-1.5 w-4.5 h-4.5 rounded flex items-center justify-center border shadow-sm transition-colors"
+                <button
+                  type="button"
+                  role="checkbox"
+                  :aria-label="`選取 ${item.originalFilename}`"
+                  :aria-checked="mediaStore.selectedMediaIds.has(item.id)"
+                  :disabled="item.restricted"
+                  class="cursor-pointer absolute top-1.5 left-1.5 w-4.5 h-4.5 rounded flex items-center justify-center border shadow-sm transition-colors"
                   :class="
                     item.restricted
                       ? 'bg-canvas/75 border-line-subtle opacity-45'
                       : mediaStore.selectedMediaIds.has(item.id)
-                        ? 'bg-accent-solid border-accent text-white'
+                        ? 'bg-accent-solid border-accent text-canvas'
                         : 'bg-canvas/85 border-ink-secondary/80 text-transparent group-hover:border-ink-primary'
                   "
                 >
-                  <span class="i-lucide-check text-[11px]" />
-                </div>
+                  <span class="i-lucide-check text-xs" />
+                </button>
 
                 <!-- Format Badge -->
                 <span
@@ -436,6 +447,7 @@ function selectVariantAndDownload(item: MediaItem, variantUri?: string): void {
               <input
                 type="checkbox"
                 class="accent-accent shrink-0 cursor-pointer"
+                :aria-label="`選取 ${mediaStore.filteredItems[vRow.index].originalFilename}`"
                 :disabled="mediaStore.filteredItems[vRow.index].restricted"
                 :checked="mediaStore.selectedMediaIds.has(mediaStore.filteredItems[vRow.index].id)"
                 @click.stop
@@ -443,7 +455,7 @@ function selectVariantAndDownload(item: MediaItem, variantUri?: string): void {
               />
 
               <div class="w-10 h-10 rounded media-checkerboard overflow-hidden shrink-0 flex items-center justify-center">
-                <img
+                <MediaPreview
                   v-if="mediaStore.filteredItems[vRow.index].previewUrl"
                   :src="mediaStore.filteredItems[vRow.index].previewUrl"
                   :alt="mediaStore.filteredItems[vRow.index].originalFilename"
@@ -516,6 +528,7 @@ function selectVariantAndDownload(item: MediaItem, variantUri?: string): void {
     <!-- Native <dialog> for HLS Quality Selection & Stream Inspection -->
     <dialog
       ref="qualityDialogRef"
+      aria-label="畫質與串流資訊"
       class="m-auto w-[min(92vw,340px)] rounded-lg bg-surface-1 text-ink-primary border border-line-strong p-0 shadow-2xl backdrop:bg-black/65"
       @cancel.prevent="closeQualityDialog"
     >

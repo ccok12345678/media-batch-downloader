@@ -59,16 +59,17 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
         <div>
           <h2 class="text-sm font-semibold text-ink-primary">批次下載進度</h2>
           <p class="text-[11px] font-mono text-ink-secondary mt-0.5 tabular-nums">
-            並發上限 {{ downloadStore.concurrency }} · 速度 {{ formatSpeed(downloadStore.totalSpeedBps) }} · ETA {{ formatEta(downloadStore.estimatedRemainingSeconds) }}
+            同時下載上限 {{ downloadStore.concurrency }} · 速度 {{ formatSpeed(downloadStore.totalSpeedBps) }} · ETA {{ formatEta(downloadStore.estimatedRemainingSeconds) }}
           </p>
         </div>
-        <span class="text-base font-mono font-semibold tabular-nums text-accent">
+        <span class="text-xl font-mono font-semibold tabular-nums text-accent">
           {{ downloadStore.overallPercent }}%
         </span>
       </div>
 
       <!-- Overall Progress Bar -->
-      <div class="h-2 rounded-full bg-canvas overflow-hidden border border-line-strong/60">
+      <div role="progressbar" aria-label="整體進度" :aria-valuenow="downloadStore.overallPercent"
+           class="h-2 rounded-full bg-canvas overflow-hidden border border-line-strong/60">
         <div
           class="h-full transition-all duration-300"
           :class="
@@ -103,7 +104,7 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
       </div>
 
       <!-- Global Controls -->
-      <div class="flex flex-wrap items-center gap-1.5">
+      <div class="queue-actions flex flex-wrap items-center gap-1.5">
         <button
           type="button"
           class="btn-secondary px-2.5 py-1 text-xs"
@@ -155,7 +156,7 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
     </section>
 
     <!-- Status Filter Tabs -->
-    <nav class="shrink-0 px-3 py-1.5 border-b border-line-subtle bg-canvas flex items-center gap-1" aria-label="任務狀態篩選">
+    <nav class="shrink-0 px-3 py-1.5 border-b border-line-subtle bg-canvas flex flex-wrap items-center gap-1" aria-label="任務狀態篩選">
       <button
         v-for="tab in [
           { id: 'all', label: `全部 (${downloadStore.counts.total})` },
@@ -175,15 +176,15 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
     </nav>
 
     <!-- Task Queue List -->
-    <section class="flex-1 min-h-0 overflow-y-auto p-3 space-y-2">
+    <section class="flex-1 min-h-36 overflow-y-auto p-3 space-y-2">
       <div
         v-if="downloadStore.filteredTasks.length === 0"
-        class="h-full flex flex-col items-center justify-center text-center text-ink-muted px-6 gap-2"
+        class="empty-state"
       >
-        <span class="i-lucide-inbox text-3xl opacity-60" />
-        <p class="text-xs text-ink-primary font-medium">目前沒有下載任務</p>
-        <p class="text-xs text-ink-secondary leading-relaxed">
-          在「探索」分頁勾選媒體項目並點擊「開始下載」，佇列進度會顯示於此處。
+        <span class="i-lucide-inbox text-4xl text-accent" />
+        <p class="text-xs text-ink-primary font-medium">{{ downloadStore.counts.total ? '沒有符合此狀態的任務' : '目前沒有下載任務' }}</p>
+        <p v-if="!downloadStore.counts.total">
+          在「探索」勾選媒體並按「開始下載」，<br />就能在這裡查看進度。
         </p>
       </div>
 
@@ -192,8 +193,8 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
         :key="task.taskId"
         class="panel-card p-2.5 space-y-2"
       >
-        <div class="flex items-start justify-between gap-2">
-          <div class="min-w-0 flex-1">
+        <div class="flex flex-wrap items-start justify-between gap-2">
+          <div class="min-w-0 flex-1 basis-44">
             <div class="flex items-center gap-1.5">
               <span
                 class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold border shrink-0"
@@ -235,7 +236,7 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
           </div>
 
           <!-- Single-task Actions -->
-          <div class="flex items-center gap-1 shrink-0">
+          <div class="flex items-center gap-1 shrink-0 ml-auto">
             <button
               v-if="task.status === 'downloading'"
               type="button"
@@ -325,7 +326,7 @@ function statusMeta(status: DownloadTask['status']): { label: string; cls: strin
             <div v-else class="h-full w-1/2 bg-info/70 animate-pulse rounded-full" />
           </div>
 
-          <div class="flex items-center justify-between text-[11px] font-mono text-ink-secondary tabular-nums">
+          <div class="flex flex-wrap items-center justify-between text-[11px] font-mono text-ink-secondary tabular-nums">
             <span>
               {{ formatBytes(downloadStore.getTaskMetrics(task).bytesReceived) }}
               <template v-if="downloadStore.getTaskMetrics(task).totalBytes > 0">

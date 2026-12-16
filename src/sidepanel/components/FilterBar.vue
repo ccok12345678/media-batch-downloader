@@ -125,9 +125,8 @@ function formatTabChipLabel(title: string | undefined, tid: number): string {
   <section class="shrink-0 border-b border-line-subtle bg-surface-1/50">
     <!-- Always-visible primary filter row -->
     <div class="px-3 py-2 space-y-2">
-      <div class="flex items-center justify-between gap-2">
-        <!-- Media Type Segmented Switch -->
-        <div class="seg-track">
+      <div class="flex flex-wrap items-center justify-between gap-1">
+        <div class="type-tabs">
           <button
             type="button"
             class="seg-btn px-2 py-1 text-xs"
@@ -161,14 +160,14 @@ function formatTabChipLabel(title: string | undefined, tid: number): string {
           <button
             v-if="mediaStore.hasActiveFilter"
             type="button"
-            class="btn-ghost px-2 py-1 text-xs text-accent hover:text-accent-hover"
+            class="btn-ghost p-1 text-xs text-accent hover:text-accent-hover"
             @click="mediaStore.resetFilters()"
           >
             重置
           </button>
           <button
             type="button"
-            class="btn-secondary px-2.5 py-1 text-xs"
+            class="btn-secondary px-2 py-1 text-xs"
             :class="expanded || mediaStore.hasActiveFilter ? '!border-accent text-ink-primary' : ''"
             :aria-expanded="expanded"
             @click="expanded = !expanded"
