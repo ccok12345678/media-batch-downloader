@@ -1,3 +1,4 @@
+import { streamPreview } from '../shared/video-preview';
 import type {
   ExtractedRawMedia,
   MediaItem,
@@ -520,7 +521,7 @@ export async function scanTabs(options: ScanTabsOptions = {}): Promise<ScanTabsD
   );
   const timeoutMs = options.timeoutMs ?? DEFAULT_TAB_TIMEOUT_MS;
   const retryOnTimeout = options.retryOnTimeout ?? true;
-  const optionsKey = `${extractOpts.includeBackgroundImages ? 1 : 0}:${extractOpts.includeSvg ? 1 : 0}:${includeIframes ? 1 : 0}`;
+  const optionsKey = `${EXTRACTOR_VERSION}:${extractOpts.includeBackgroundImages ? 1 : 0}:${extractOpts.includeSvg ? 1 : 0}:${includeIframes ? 1 : 0}`;
 
   const skippedTabs: SkippedTabInfo[] = [];
   const validTabs: chrome.tabs.Tab[] = [];
@@ -571,8 +572,7 @@ export async function scanTabs(options: ScanTabsOptions = {}): Promise<ScanTabsD
     const captured = await getCapturedHlsStreamsForTab(tabId);
     if (captured.length === 0) return baseItems;
 
-    // Borrow poster & dimensions from any DOM <video> on this tab (common for blob: MSE players)
-    const domVideo = baseItems.find((i) => i.type === 'video' && (i.previewUrl || i.width || i.height));
+    const preview = streamPreview(baseItems);
     const streamRawItems: ExtractedRawMedia[] = captured.map((stream) => {
       const streamType = stream.streamType ?? detectStreamType(stream.url, stream.mimeType) ?? 'hls';
       const defaultMime =
@@ -581,9 +581,7 @@ export async function scanTabs(options: ScanTabsOptions = {}): Promise<ScanTabsD
         url: stream.url,
         type: 'video',
         mimeType: stream.mimeType || defaultMime,
-        width: domVideo?.width,
-        height: domVideo?.height,
-        previewUrl: domVideo?.previewUrl,
+        ...preview,
         sourceTag: streamType === 'dash' ? 'webrequest-dash' : 'webrequest-hls',
         streamType,
         hlsReferer: resolveStreamReferer(tabUrl, stream.initiator),

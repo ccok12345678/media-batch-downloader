@@ -298,16 +298,10 @@ function selectVariantAndDownload(item: MediaItem, variantUri?: string): void {
               <!-- Thumbnail -->
               <div class="relative aspect-4/3 media-checkerboard overflow-hidden flex items-center justify-center">
                 <MediaPreview
-                  v-if="item.previewUrl"
-                  :src="item.previewUrl"
-                  :alt="item.originalFilename"
-                  loading="lazy"
+                  :key="item.id"
+                  :item="item"
                   class="w-full h-full object-contain transition-transform duration-200 group-hover:scale-103"
                 />
-                <div v-else class="flex flex-col items-center gap-1 text-ink-muted">
-                  <span class="i-lucide-film text-2xl" />
-                  <span class="text-[10px] font-mono uppercase">{{ item.ext || 'VIDEO' }}</span>
-                </div>
 
                 <!-- Selection Checkbox Indicator -->
                 <button
@@ -456,13 +450,10 @@ function selectVariantAndDownload(item: MediaItem, variantUri?: string): void {
 
               <div class="w-10 h-10 rounded media-checkerboard overflow-hidden shrink-0 flex items-center justify-center">
                 <MediaPreview
-                  v-if="mediaStore.filteredItems[vRow.index].previewUrl"
-                  :src="mediaStore.filteredItems[vRow.index].previewUrl"
-                  :alt="mediaStore.filteredItems[vRow.index].originalFilename"
-                  loading="lazy"
+                  :key="mediaStore.filteredItems[vRow.index].id"
+                  :item="mediaStore.filteredItems[vRow.index]"
                   class="w-full h-full object-contain"
                 />
-                <span v-else class="i-lucide-film text-ink-muted text-sm" />
               </div>
 
               <div class="min-w-0 flex-1">

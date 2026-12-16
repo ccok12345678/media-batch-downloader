@@ -1,3 +1,4 @@
+import { streamPreview } from '@/shared/video-preview';
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 import {
@@ -798,9 +799,7 @@ export const useMediaStore = defineStore('media', () => {
 
         const tabMeta = scannedTabLookup.value.get(tabId);
         const tabRecord = tabs.value.find((t) => t.id === tabId);
-        const domVideo = items.value.find(
-          (i) => i.type === 'video' && i.sourceTabIds.includes(tabId) && (i.previewUrl || i.width)
-        );
+        const preview = streamPreview(items.value.filter((item) => item.sourceTabIds.includes(tabId)));
 
         for (const stream of capturedList) {
           if (!stream?.url || existingUrls.has(stream.url)) continue;
@@ -818,13 +817,11 @@ export const useMediaStore = defineStore('media', () => {
             ext: ext || defaultExt,
             mimeType: stream.mimeType || defaultMime,
             originalFilename: filename,
-            width: domVideo?.width,
-            height: domVideo?.height,
+            ...preview,
             sourceTabIds: [tabId],
             primaryTabTitle: tabMeta?.title || tabRecord?.title || `Tab ${tabId}`,
             primaryTabUrl: tabRecord?.url || stream.initiator || '',
             domain: extractDomain(stream.url),
-            previewUrl: domVideo?.previewUrl,
             sourceTag: streamType === 'dash' ? 'webrequest-dash' : 'webrequest-hls',
             streamType,
             hlsReferer: resolveStreamReferer(tabRecord?.url, stream.initiator),

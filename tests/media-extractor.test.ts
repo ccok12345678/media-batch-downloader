@@ -153,3 +153,74 @@ describe('media-extractor', () => {
     expect(result[0].url).toBe('https://imx.to/i/sample_0005.jpg');
   });
 });
+
+describe('video thumbnails', () => {
+  it('shares a bounded frame with stream manifests without creating a separate image item', async () => {
+    document.head.innerHTML = '';
+    document.body.innerHTML = `
+      <video src="https://example.com/small.mp4" poster="/small.jpg"></video>
+      <video src="blob:https://example.com/player"></video>
+    `;
+    const player = document.querySelectorAll('video')[1];
+    Object.defineProperties(player, {
+      readyState: { value: 2 },
+      videoWidth: { value: 1920 },
+      videoHeight: { value: 1080 },
+    });
+    const drawImage = vi.fn();
+    const frame = 'data:image/jpeg;base64,abcd';
+    const canvas = HTMLCanvasElement.prototype;
+    const context = vi.spyOn(canvas, 'getContext').mockReturnValue({ drawImage } as unknown as CanvasRenderingContext2D);
+    const encode = vi.spyOn(canvas, 'toDataURL').mockReturnValue(frame);
+    const resources = vi.spyOn(window.performance, 'getEntriesByType').mockReturnValue(
+      ['master.m3u8', 'index.mpd'].map((file) => ({ name: `https://example.com/${file}` } as PerformanceEntry))
+    );
+    try {
+      const items = await extractMediaFromDocument(document, window);
+      expect(drawImage).toHaveBeenCalledWith(player, 0, 0, 320, 180);
+      expect(encode).toHaveBeenCalledTimes(1);
+      expect(items.filter((item) => item.previewUrl === frame).map((item) => item.sourceTag))
+        .toEqual(['video', 'perf-hls', 'perf-dash']);
+      expect(items.some((item) => item.url === frame)).toBe(false);
+    } finally {
+      context.mockRestore();
+      encode.mockRestore();
+      resources.mockRestore();
+    }
+  });
+
+  it('uses the page cover when cross-origin pixels cannot be read', async () => {
+    document.head.innerHTML = '<meta property="og:image" content="https://example.com/cover.jpg">';
+    document.body.innerHTML = '<video src="blob:https://example.com/player"></video>';
+    Object.defineProperties(document.querySelector('video')!, {
+      readyState: { value: 3 },
+      videoWidth: { value: 640 },
+      videoHeight: { value: 360 },
+    });
+    const context = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(() => {
+      throw new DOMException('Tainted canvas', 'SecurityError');
+    });
+    try {
+      const items = await extractMediaFromDocument(document, window);
+      expect(context).toHaveBeenCalled();
+      expect(items.find((item) => item.type === 'video')).toMatchObject({
+        previewUrl: 'https://example.com/cover.jpg',
+        restricted: true,
+      });
+    } finally {
+      context.mockRestore();
+    }
+  });
+
+  it('keeps each unloaded video’s own poster and leaves direct links for lazy preview', async () => {
+    document.head.innerHTML = '';
+    document.body.innerHTML = `
+      <video data-poster="https://example.com/first.jpg" src="https://example.com/first.mp4"></video>
+      <video poster="https://example.com/second.jpg"><source src="https://example.com/second.webm"></video>
+      <a href="https://example.com/third.mp4">Download</a>
+    `;
+    const items = await extractMediaFromDocument(document, window);
+    expect(items.filter((item) => item.type === 'video').map((item) => item.previewUrl))
+      .toEqual(['https://example.com/first.jpg', 'https://example.com/second.jpg', undefined]);
+  });
+});

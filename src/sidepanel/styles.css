@@ -175,7 +175,7 @@ main {
   height: 20px;
 }
 
-.media-checkerboard > .i-lucide-image-off {
+.media-checkerboard > .preview-unavailable {
   width: 50%;
   height: 50%;
   max-width: 24px;

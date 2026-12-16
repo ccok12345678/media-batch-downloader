@@ -1,3 +1,4 @@
+import { streamPreview, type PreviewSource } from '../shared/video-preview';
 import type { ExtractedRawMedia } from '../shared/types';
 import {
   detectMediaRestriction,
@@ -9,7 +10,7 @@ import {
   resolveAbsoluteUrl,
 } from '../shared/url-utils';
 
-export const EXTRACTOR_VERSION = 5;
+export const EXTRACTOR_VERSION = 6;
 
 export interface ExtractionOptions {
   includeBackgroundImages?: boolean;
@@ -181,6 +182,25 @@ function collectBackgroundRulesFromStyleSheets(doc: Document): {
   return { candidates, hasCrossOriginStylesheet };
 }
 
+// Read only an already decoded frame. Never seek, play or wait on the source tab.
+function captureFrame(video: HTMLVideoElement): string | undefined {
+  const { videoWidth: width, videoHeight: height } = video;
+  if (video.readyState < 2 || !width || !height || video.mediaKeys || video.srcObject) return;
+  try {
+    const canvas = video.ownerDocument.createElement('canvas');
+    const scale = Math.min(1, 320 / width, 240 / height);
+    canvas.width = Math.max(1, Math.round(width * scale));
+    canvas.height = Math.max(1, Math.round(height * scale));
+    const context = canvas.getContext('2d');
+    if (!context) return;
+    context.drawImage(video, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/jpeg', 0.72);
+  } catch {
+    // Cross-origin frames can be displayed but cannot be read back.
+    return undefined;
+  }
+}
+
 /**
  * Fully synchronous DOM media extractor.
  * Avoiding async continuations (rAF, timers, MessageChannel, chrome.storage IPC)
@@ -291,7 +311,10 @@ export function extractMediaFromDocumentSync(
 
   // 3. Scan <video> elements and nested <source>
   const videos = doc.querySelectorAll('video');
-  let primaryVideoMeta: { poster?: string; width?: number; height?: number } | null = null;
+  const cover = doc.querySelector('meta[property="og:image"], meta[property="og:image:secure_url"], meta[name="twitter:image"]');
+  const pageCover = resolveAbsoluteUrl(cover?.getAttribute('content') || '', baseUrl) ?? undefined;
+  const players: PreviewSource[] = [];
+  let frameBudget = 6; // Bound synchronous canvas work on video feeds.
   for (let i = 0; i < videos.length; i++) {
     const video = videos[i];
     const posterAttr = video.getAttribute('poster');
@@ -309,18 +332,26 @@ export function extractMediaFromDocumentSync(
 
     const width = video.videoWidth || video.clientWidth || undefined;
     const height = video.videoHeight || video.clientHeight || undefined;
-    if (!primaryVideoMeta && (resolvedPoster || width || height)) {
-      primaryVideoMeta = { poster: resolvedPoster, width, height };
-    }
-
     const primarySrc = video.currentSrc || video.getAttribute('src');
+    const lazyPoster = video.getAttribute('data-poster') || video.getAttribute('data-thumbnail');
+    let previewUrl = resolveAbsoluteUrl(lazyPoster || '', baseUrl) || resolvedPoster;
+    const needsFrame = !previewUrl || /^(data|blob):/.test(previewUrl) || primarySrc?.startsWith('blob:');
+    if (needsFrame && video.readyState >= 2 && frameBudget > 0) {
+      frameBudget--;
+      previewUrl = captureFrame(video) || previewUrl;
+    }
+    if (videos.length === 1 && (primarySrc?.startsWith('blob:') || detectStreamType(primarySrc || ''))) {
+      previewUrl ??= pageCover;
+    }
+    players.push({ type: 'video', sourceTag: 'video', previewUrl, width, height });
+
     if (primarySrc) {
       registerItem({
         url: primarySrc,
         type: 'video',
         width,
         height,
-        previewUrl: resolvedPoster,
+        previewUrl,
         sourceTag: 'video',
       });
     }
@@ -336,7 +367,7 @@ export function extractMediaFromDocumentSync(
         width,
         height,
         mimeType: source.getAttribute('type') || undefined,
-        previewUrl: resolvedPoster,
+        previewUrl,
         sourceTag: 'video-source',
       });
     }
@@ -344,6 +375,7 @@ export function extractMediaFromDocumentSync(
 
   // 3b. Scan PerformanceResourceTiming for already-loaded HLS (.m3u8) / DASH (.mpd) manifests
   try {
+    const preview = streamPreview(players, pageCover);
     const perfEntries = win.performance?.getEntriesByType?.('resource');
     if (Array.isArray(perfEntries)) {
       for (let i = 0; i < perfEntries.length; i++) {
@@ -355,9 +387,7 @@ export function extractMediaFromDocumentSync(
             type: 'video',
             mimeType:
               detected === 'dash' ? 'application/dash+xml' : 'application/vnd.apple.mpegurl',
-            width: primaryVideoMeta?.width,
-            height: primaryVideoMeta?.height,
-            previewUrl: primaryVideoMeta?.poster,
+            ...preview,
             sourceTag: detected === 'dash' ? 'perf-dash' : 'perf-hls',
             streamType: detected,
             hlsReferer: baseUrl,
@@ -407,7 +437,7 @@ export function extractMediaFromDocumentSync(
     registerItem({
       url: content,
       type: isVideo ? 'video' : 'image',
-      previewUrl: isVideo ? undefined : content,
+      previewUrl: isVideo ? pageCover : resolveAbsoluteUrl(content, baseUrl) ?? undefined,
       sourceTag: 'meta',
     });
   }
