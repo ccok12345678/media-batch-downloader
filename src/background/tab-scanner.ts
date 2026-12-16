@@ -256,6 +256,7 @@ export function mergeTabItemsIntoMap(
       if (!existing.previewUrl && raw.previewUrl) existing.previewUrl = raw.previewUrl;
       if (!existing.mimeType && raw.mimeType) existing.mimeType = raw.mimeType;
       if (raw.streamType) existing.streamType = raw.streamType;
+      if (raw.sourceTag === 'webrequest-hls') existing.sourceTag = raw.sourceTag;
       if (!existing.hlsReferer && raw.hlsReferer) existing.hlsReferer = raw.hlsReferer;
 
       if (!tabEntry) {

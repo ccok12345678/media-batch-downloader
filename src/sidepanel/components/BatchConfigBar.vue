@@ -378,7 +378,7 @@ async function handleStartBatch(): Promise<void> {
       <button
         type="button"
         class="btn-primary flex-1 min-h-9 text-[13px] shrink-0"
-        :disabled="mediaStore.selectedItems.length === 0 || mediaStore.isStartingBatch"
+        :disabled="mediaStore.selectedItems.length === 0 || mediaStore.isStartingBatch || mediaStore.groupingSelection"
         @click="handleStartBatch"
       >
         <span
@@ -387,7 +387,8 @@ async function handleStartBatch(): Promise<void> {
             mediaStore.isStartingBatch ? 'i-lucide-loader-2 animate-spin' : 'i-lucide-download'
           "
         />
-        <span>開始下載 ({{ mediaStore.selectedItems.length }})</span>
+        <span v-if="mediaStore.groupingSelection">整合畫質中…</span>
+        <span v-else>開始下載 ({{ mediaStore.selectedItems.length }})</span>
       </button>
     </div>
 

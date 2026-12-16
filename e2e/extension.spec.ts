@@ -61,6 +61,20 @@ function startFixtureServer(): Promise<{ server: http.Server; baseUrl: string }>
         return;
       }
 
+      if (req.url?.endsWith('.m3u8')) {
+        res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+        res.end(req.url === '/master.m3u8'
+          ? `#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360
+index-f1.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080
+index-f2.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720
+index-f3.m3u8`
+          : '#EXTM3U\n#EXTINF:4,\nclip.ts\n#EXT-X-ENDLIST');
+        return;
+      }
+
       if (req.url?.startsWith('/assets/')) {
         const isVideo = req.url.endsWith('.mp4');
         res.writeHead(200, { 'Content-Type': isVideo ? 'video/mp4' : 'image/png' });
@@ -176,6 +190,22 @@ test.describe('Media Batch Downloader MV3 Extension E2E', () => {
       await panelPage.getByRole('button', { name: /影片 \(1\)/ }).click();
       await expect(panelPage.getByText('sample-clip', { exact: true })).toBeVisible();
       await expect(panelPage.getByText('photo-hd', { exact: true })).toHaveCount(0);
+
+      // The player requests three renditions and their master after the scan.
+      await galleryPage.evaluate(async () => {
+        for (const name of ['index-f1', 'index-f2', 'index-f3', 'master']) {
+          await fetch('/' + name + '.m3u8');
+        }
+      });
+      await expect(panelPage.getByText(/HLS→MP4 · 1080p/i)).toBeVisible();
+      await expect(panelPage.getByRole('button', { name: /影片 \(2\)/ })).toBeVisible();
+      await panelPage.getByRole('button', { name: '選擇 HLS 畫質' }).click();
+      const qualities = panelPage.getByRole('radio');
+      await expect(qualities).toHaveCount(3);
+      await expect(qualities.first()).toBeChecked();
+      await qualities.nth(1).check();
+      await panelPage.keyboard.press('Escape');
+      await expect(panelPage.getByText(/HLS→MP4 · 720p/i)).toBeVisible();
 
       // Reset filter and select all
       await panelPage.getByRole('button', { name: '重置' }).click();

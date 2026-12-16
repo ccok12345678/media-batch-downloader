@@ -128,7 +128,15 @@ function streamBadgeLabel(item: MediaItem): string {
     }
     return 'DASH';
   }
-  if (kind === 'hls') return 'HLS→MP4';
+  if (kind === 'hls') {
+    const variants = mediaStore.hlsProbeMap[item.id]?.result?.variants;
+    if (variants?.length) {
+      const active = variants.find(v => v.uri === mediaStore.selectedHlsVariant[item.id]);
+      const quality = active?.height ? active.height + 'p' : variants.length + ' 種畫質';
+      return `HLS→MP4 · ${quality}`;
+    }
+    return 'HLS→MP4';
+  }
   return item.ext || item.type;
 }
 

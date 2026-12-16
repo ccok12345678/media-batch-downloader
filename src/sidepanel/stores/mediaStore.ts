@@ -1,6 +1,6 @@
 import { streamPreview } from '@/shared/video-preview';
 import { defineStore } from 'pinia';
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import {
   SCAN_PORT_NAME,
   type BatchDownloadItemInput,
@@ -49,6 +49,7 @@ import {
   extractDomain,
   extractFilenameAndExt,
   hashString,
+  normalizeUrl,
   resolveStreamReferer,
 } from '@/shared/url-utils';
 import { sendRuntimeMessage } from '../utils/runtime';
@@ -65,7 +66,7 @@ export interface HlsProbeState {
 let probeRuleSeq = 1;
 
 export const useMediaStore = defineStore('media', () => {
-  const items = ref<MediaItem[]>([]);
+  const rawItems = ref<MediaItem[]>([]);
   const tabs = ref<ScannableTab[]>([]);
   const scanMode = ref<'current' | 'multi'>('current');
   const allWindows = ref(false);
@@ -127,6 +128,82 @@ export const useMediaStore = defineStore('media', () => {
     | ((changes: Record<string, chrome.storage.StorageChange>, areaName: string) => void)
     | null = null;
 
+  // Keep raw captures for incremental scans and deduplication, even when a
+  // playlist is already represented by the quality menu of another item.
+  const hlsItems = computed(() => rawItems.value.filter(
+    item => item.type === 'video' && getStreamType(item) === 'hls' && !item.restricted
+  ));
+  const parents = computed(() => {
+    const byUrl = new Map(hlsItems.value.map(item => [item.url, item]));
+    const grouped = new Map<string, MediaItem>();
+    for (const master of hlsItems.value) {
+      const result = hlsProbeMap.value[master.id]?.result;
+      if (!result?.isMaster || result.hasDrm) continue;
+      for (const variant of result.variants) {
+        for (const url of [variant.uri, variant.audioUri]) {
+          const child = url && byUrl.get(normalizeUrl(url));
+          if (!child || child === master || grouped.has(child.id)) continue;
+          if (hlsProbeMap.value[child.id]?.result?.isMaster) continue;
+          if (child.sourceTabIds.every(id => master.sourceTabIds.includes(id))) {
+            grouped.set(child.id, master);
+          }
+        }
+      }
+    }
+    return grouped;
+  });
+  const items = computed(() => parents.value.size
+    ? rawItems.value.filter(item => !parents.value.has(item.id))
+    : rawItems.value
+  );
+
+  watch(parents, grouped => {
+    for (const [childId, master] of grouped) {
+      if (!selectedMediaIds.value.delete(childId)) continue;
+      if (!selectedMediaIds.value.has(master.id)) {
+        const child = hlsItems.value.find(item => item.id === childId);
+        const variant = hlsProbeMap.value[master.id]?.result?.variants.find(v => normalizeUrl(v.uri) === child?.url);
+        if (variant) setSelectedHlsVariant(master.id, variant.uri);
+        selectedMediaIds.value.add(master.id);
+      }
+      if (lastInteractedId.value === childId) lastInteractedId.value = master.id;
+    }
+  });
+
+  // Only automatically request playlists already observed during playback.
+  // Try likely masters first so their variants need no further requests.
+  let pendingProbes: MediaItem[] = [];
+  const probing = ref(false);
+  watch([rawItems, isScanning], () => {
+    pendingProbes = [];
+    if (isScanning.value || hlsItems.value.length < 2) return;
+    const counts = new Map<number, number>();
+    for (const item of hlsItems.value) {
+      for (const id of item.sourceTabIds) counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+    pendingProbes = hlsItems.value.filter(item =>
+      (item.sourceTag === 'webrequest-hls' || item.sourceTag === 'perf-hls') &&
+      /^https?:\/\//i.test(item.url) &&
+      item.sourceTabIds.some(id => (counts.get(id) ?? 0) > 1) &&
+      !hlsProbeMap.value[item.id]
+    ).sort((a, b) => Number(/master/i.test(b.originalFilename)) - Number(/master/i.test(a.originalFilename)));
+    void probeCapturedPlaylists();
+  });
+
+  async function probeCapturedPlaylists(): Promise<void> {
+    if (probing.value) return;
+    probing.value = true;
+    try {
+      while (pendingProbes.length) {
+        const item = pendingProbes.shift()!;
+        if (parents.value.has(item.id) || hlsProbeMap.value[item.id]) continue;
+        await inspectHlsVariants(item, true);
+      }
+    } finally {
+      probing.value = false;
+    }
+  }
+
   const filterResult = computed(() => filterMediaItems(items.value, filter.value));
   const filteredItems = computed(() => filterResult.value.items);
   const filterErrors = computed(() => filterResult.value.errors);
@@ -162,6 +239,11 @@ export const useMediaStore = defineStore('media', () => {
 
   const selectedItems = computed(() =>
     filteredItems.value.filter((item) => selectedMediaIds.value.has(item.id) && !item.restricted)
+  );
+
+  const groupingSelection = computed(() =>
+    (isScanning.value || probing.value) &&
+    selectedItems.value.filter(item => getStreamType(item) === 'hls').length > 1
   );
 
   // Items targeted for batch preview/download: selectedItems if any, otherwise all non-restricted filtered items
@@ -293,8 +375,8 @@ export const useMediaStore = defineStore('media', () => {
 
   async function loadCachedScan(): Promise<void> {
     const cached = await getLastScanResult();
-    if (cached && cached.items.length > 0 && items.value.length === 0) {
-      items.value = cached.items;
+    if (cached && cached.items.length > 0 && rawItems.value.length === 0) {
+      rawItems.value = cached.items;
       scannedTabIds.value = cached.scannedTabIds;
       skippedTabs.value = cached.skippedTabs;
       lastScannedAt.value = cached.scannedAt;
@@ -358,6 +440,9 @@ export const useMediaStore = defineStore('media', () => {
         if ((incoming.width ?? 0) > (existing.width ?? 0)) existing.width = incoming.width;
         if ((incoming.height ?? 0) > (existing.height ?? 0)) existing.height = incoming.height;
         if (!existing.previewUrl && incoming.previewUrl) existing.previewUrl = incoming.previewUrl;
+        if (incoming.sourceTag === 'webrequest-hls' || incoming.sourceTag === 'perf-hls') {
+          existing.sourceTag = incoming.sourceTag;
+        }
         if (!existing.mimeType && incoming.mimeType) existing.mimeType = incoming.mimeType;
       } else {
         map.set(incoming.url, {
@@ -369,7 +454,7 @@ export const useMediaStore = defineStore('media', () => {
   }
 
   function finalizeScanResult(result: ScanTabsResult): void {
-    items.value = result.items;
+    rawItems.value = result.items;
     scannedTabIds.value = result.scannedTabIds;
     skippedTabs.value = result.skippedTabs;
     lastScannedAt.value = result.scannedAt;
@@ -409,7 +494,7 @@ export const useMediaStore = defineStore('media', () => {
         : [];
 
       if (mergeWithExisting) {
-        mergeIntoMediaMap(streamMap, items.value);
+        mergeIntoMediaMap(streamMap, rawItems.value);
         for (const id of scannedTabIds.value) streamedTabIds.add(id);
       }
 
@@ -432,7 +517,7 @@ export const useMediaStore = defineStore('media', () => {
             if (!mergeWithExisting) {
               streamMap.clear();
               streamedTabIds.clear();
-              items.value = [];
+              rawItems.value = [];
               scannedTabIds.value = [];
             }
             skippedTabs.value = [...preservedSkipped, ...event.skippedTabs];
@@ -448,7 +533,7 @@ export const useMediaStore = defineStore('media', () => {
           case 'SCAN_TAB_RESULT': {
             mergeIntoMediaMap(streamMap, event.tabItems);
             streamedTabIds.add(event.tabId);
-            items.value = Array.from(streamMap.values());
+            rawItems.value = Array.from(streamMap.values());
             scannedTabIds.value = Array.from(streamedTabIds);
             scanProgress.value = {
               active: true,
@@ -526,6 +611,11 @@ export const useMediaStore = defineStore('media', () => {
     scanError.value = null;
     scanProgress.value = { active: true, completed: 0, total: 0, cachedHits: 0 };
     const mergeWithExisting = Boolean(opts?.mergeWithExisting);
+    if (opts?.forceRefresh) {
+      for (const item of hlsItems.value) {
+        if (!hlsProbeMap.value[item.id]?.loading) delete hlsProbeMap.value[item.id];
+      }
+    }
     try {
       // Avoid blocking scan start with redundant tab-list refresh when tabs are already loaded
       if (tabs.value.length === 0) {
@@ -563,7 +653,7 @@ export const useMediaStore = defineStore('media', () => {
         });
         if (mergeWithExisting) {
           const mergedMap = new Map<string, MediaItem>();
-          mergeIntoMediaMap(mergedMap, items.value);
+          mergeIntoMediaMap(mergedMap, rawItems.value);
           mergeIntoMediaMap(mergedMap, raw.items);
           const mergedIds = Array.from(new Set([...scannedTabIds.value, ...raw.scannedTabIds]));
           const preservedSkipped = skippedTabs.value.filter((s) => s.retryable === false);
@@ -716,7 +806,7 @@ export const useMediaStore = defineStore('media', () => {
     };
   }
 
-  async function inspectHlsVariants(item: MediaItem): Promise<HlsProbeResult | null> {
+  async function inspectHlsVariants(item: MediaItem, automatic = false): Promise<HlsProbeResult | null> {
     const existing = hlsProbeMap.value[item.id];
     if (existing?.loading) return null;
 
@@ -734,7 +824,7 @@ export const useMediaStore = defineStore('media', () => {
       const host = extractDomain(item.url);
       if (referer && host && host !== 'data-url') {
         const parts = host.split('.');
-        const domains = parts.length >= 3 ? [host, parts.slice(-2).join('.')] : [host];
+        const domains = !automatic && parts.length >= 3 ? [host, parts.slice(-2).join('.')] : [host];
         await sendRuntimeMessage({
           type: 'SET_HLS_REFERER_RULE',
           payload: { ruleId, domains, referer },
@@ -745,12 +835,13 @@ export const useMediaStore = defineStore('media', () => {
       const result =
         streamType === 'dash'
           ? await probeDashManifest(item.url)
-          : await probeHlsPlaylist(item.url);
+          : await probeHlsPlaylist(item.url, automatic ? { signal: AbortSignal.timeout(5000) } : undefined);
       hlsProbeMap.value = {
         ...hlsProbeMap.value,
         [item.id]: { loading: false, result },
       };
-      if (result.isMaster && result.variants.length > 0 && !selectedHlsVariant.value[item.id]) {
+      if (result.isMaster && result.variants.length > 0 &&
+          !result.variants.some(v => v.uri === selectedHlsVariant.value[item.id])) {
         selectedHlsVariant.value = {
           ...selectedHlsVariant.value,
           [item.id]: result.variants[0].uri,
@@ -763,7 +854,7 @@ export const useMediaStore = defineStore('media', () => {
         ...hlsProbeMap.value,
         [item.id]: { loading: false, error: msg },
       };
-      showToast('error', `解析 ${streamType === 'dash' ? 'DASH' : 'HLS'} 清單失敗：${msg}`);
+      if (!automatic) showToast('error', `解析 ${streamType === 'dash' ? 'DASH' : 'HLS'} 清單失敗：${msg}`);
       return null;
     } finally {
       if (ruleInstalled) {
@@ -790,7 +881,8 @@ export const useMediaStore = defineStore('media', () => {
       }
       if (relevantTabIds.size === 0) return;
 
-      const existingUrls = new Set(items.value.map((i) => i.url));
+      const byUrl = new Map(rawItems.value.map(item => [item.url, item]));
+      let updated = false;
       const newItems: MediaItem[] = [];
 
       for (const tabId of relevantTabIds) {
@@ -799,18 +891,29 @@ export const useMediaStore = defineStore('media', () => {
 
         const tabMeta = scannedTabLookup.value.get(tabId);
         const tabRecord = tabs.value.find((t) => t.id === tabId);
-        const preview = streamPreview(items.value.filter((item) => item.sourceTabIds.includes(tabId)));
+        const preview = streamPreview(rawItems.value.filter((item) => item.sourceTabIds.includes(tabId)));
 
         for (const stream of capturedList) {
-          if (!stream?.url || existingUrls.has(stream.url)) continue;
-          existingUrls.add(stream.url);
+          if (!stream?.url) continue;
+          const existing = byUrl.get(stream.url);
+          if (existing) {
+            if (!existing.sourceTabIds.includes(tabId)) {
+              existing.sourceTabIds.push(tabId);
+              updated = true;
+            }
+            if (getStreamType(existing) === 'hls' && existing.sourceTag !== 'webrequest-hls') {
+              existing.sourceTag = 'webrequest-hls';
+              updated = true;
+            }
+            continue;
+          }
           const streamType =
             stream.streamType ?? detectStreamType(stream.url, stream.mimeType) ?? 'hls';
           const defaultExt = streamType === 'dash' ? 'mpd' : 'm3u8';
           const defaultMime =
             streamType === 'dash' ? 'application/dash+xml' : 'application/vnd.apple.mpegurl';
           const { filename, ext } = extractFilenameAndExt(stream.url, stream.mimeType);
-          newItems.push({
+          const captured: MediaItem = {
             id: hashString(stream.url),
             url: stream.url,
             type: 'video',
@@ -826,16 +929,20 @@ export const useMediaStore = defineStore('media', () => {
             streamType,
             hlsReferer: resolveStreamReferer(tabRecord?.url, stream.initiator),
             restricted: false,
-          });
+          };
+          newItems.push(captured);
+          byUrl.set(stream.url, captured);
         }
       }
 
+      if (updated || newItems.length) rawItems.value = [...newItems, ...rawItems.value];
       if (newItems.length > 0) {
-        items.value = [...newItems, ...items.value];
-        const hasHls = newItems.some((i) => i.streamType === 'hls');
-        const hasDash = newItems.some((i) => i.streamType === 'dash');
+        const visible = newItems.filter(item => !parents.value.has(item.id));
+        if (!visible.length) return;
+        const hasHls = visible.some((i) => i.streamType === 'hls');
+        const hasDash = visible.some((i) => i.streamType === 'dash');
         const label = hasHls && hasDash ? 'HLS / DASH' : hasDash ? 'DASH' : 'HLS';
-        showToast('ok', `偵測到 ${newItems.length} 個新的 ${label} 串流（可直接合併下載）`);
+        showToast('ok', `偵測到 ${visible.length} 個新的 ${label} 串流（可直接合併下載）`);
       }
     };
     chrome.storage.onChanged.addListener(hlsStorageListener);
@@ -918,6 +1025,7 @@ export const useMediaStore = defineStore('media', () => {
   }
 
   async function startBatchDownload(): Promise<boolean> {
+    if (groupingSelection.value) return false;
     const targets = selectedItems.value;
     if (targets.length === 0) {
       showToast('error', '請先勾選至少一個要下載的媒體項目');
@@ -1076,6 +1184,7 @@ export const useMediaStore = defineStore('media', () => {
   }
 
   return {
+    rawItems,
     items,
     tabs,
     scanMode,
@@ -1104,6 +1213,7 @@ export const useMediaStore = defineStore('media', () => {
     localDirName,
     localFsProgress,
     isStartingBatch,
+    groupingSelection,
     downloadingIds,
     statusToast,
     hlsProbeMap,

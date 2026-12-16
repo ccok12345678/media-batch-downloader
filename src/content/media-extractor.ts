@@ -231,6 +231,7 @@ export function extractMediaFromDocumentSync(
       if (!existing.previewUrl && item.previewUrl) existing.previewUrl = item.previewUrl;
       if (!existing.mimeType && item.mimeType) existing.mimeType = item.mimeType;
       if (streamType) existing.streamType = streamType;
+      if (item.sourceTag === 'perf-hls') existing.sourceTag = item.sourceTag;
       if (!existing.hlsReferer && item.hlsReferer) existing.hlsReferer = item.hlsReferer;
       return;
     }
