@@ -98,6 +98,37 @@ function removeEmulationPrevention(nalu: Uint8Array): Uint8Array {
 }
 
 /**
+ * Parses High Profile extension fields (chroma_format_idc, bit_depth_luma/chroma_minus8)
+ * from an H.264 SPS NAL unit (without start code) for ISO 14496-15 avcC boxes.
+ */
+export function parseH264SpsHighProfileFields(spsNalu: Uint8Array): {
+  chromaFormatIdc: number;
+  bitDepthLumaMinus8: number;
+  bitDepthChromaMinus8: number;
+} {
+  const defaults = { chromaFormatIdc: 1, bitDepthLumaMinus8: 0, bitDepthChromaMinus8: 0 };
+  if (spsNalu.byteLength < 5) return defaults;
+  const rbsp = removeEmulationPrevention(spsNalu.subarray(1));
+  if (rbsp.byteLength < 4) return defaults;
+
+  const reader = new BitReader(rbsp);
+  reader.readBits(24); // profile_idc(8), constraint_flags(8), level_idc(8)
+  reader.readUE(); // seq_parameter_set_id
+  const chromaFormatIdc = reader.readUE();
+  if (chromaFormatIdc === 3) {
+    reader.readBit(); // separate_colour_plane_flag
+  }
+  const bitDepthLumaMinus8 = reader.readUE();
+  const bitDepthChromaMinus8 = reader.readUE();
+
+  return {
+    chromaFormatIdc: chromaFormatIdc <= 3 ? chromaFormatIdc : 1,
+    bitDepthLumaMinus8: bitDepthLumaMinus8 <= 6 ? bitDepthLumaMinus8 : 0,
+    bitDepthChromaMinus8: bitDepthChromaMinus8 <= 6 ? bitDepthChromaMinus8 : 0,
+  };
+}
+
+/**
  * Parses H.264 SPS NAL unit (without start code) to extract coded width and height.
  */
 export function parseH264SpsDimensions(spsNalu: Uint8Array): { width: number; height: number } | null {

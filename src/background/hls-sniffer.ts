@@ -7,10 +7,18 @@ const MAX_TRACKED_TABS = 60;
 
 type HlsStreamCacheMap = Record<string, CapturedHlsStream[]>;
 
-const HLS_MIME_REGEX = /(application|audio)\/(vnd\.apple\.mpegurl|x-mpegurl|mpegurl)/i;
-const HLS_URL_REGEX = /(?:^|[/?&=#])[^/?#]*\.m3u8(?:$|[?&#])|[?&](?:format|type|ext)=m3u8(?:$|&)/i;
-const DASH_MIME_REGEX = /application\/dash\+xml/i;
-const DASH_URL_REGEX = /(?:^|[/?&=#])[^/?#]*\.mpd(?:$|[?&#])|[?&](?:format|type|ext)=mpd(?:$|&)/i;
+const STREAM_MATCHERS = {
+  hls: {
+    ext: '.m3u8',
+    mime: /(application|audio)\/(vnd\.apple\.mpegurl|x-mpegurl|mpegurl)/i,
+    url: /(?:^|[/?&=#])[^/?#]*\.m3u8(?:$|[?&#])|[?&](?:format|type|ext)=m3u8(?:$|&)/i,
+  },
+  dash: {
+    ext: '.mpd',
+    mime: /application\/dash\+xml/i,
+    url: /(?:^|[/?&=#])[^/?#]*\.mpd(?:$|[?&#])|[?&](?:format|type|ext)=mpd(?:$|&)/i,
+  },
+} as const;
 
 let writeChain: Promise<unknown> = Promise.resolve();
 
@@ -20,44 +28,28 @@ function serializeWrite<T>(fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
-export function isHlsNetworkRequest(url: string, contentType?: string): boolean {
-  if (!url) return false;
-  const lower = url.toLowerCase();
-  if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
-    return false;
-  }
-  if (contentType && HLS_MIME_REGEX.test(contentType)) {
-    return true;
-  }
+function matchStreamRequest(
+  kind: 'hls' | 'dash',
+  url: string,
+  contentType?: string
+): boolean {
+  if (!url || !/^https?:\/\//i.test(url)) return false;
+  const matcher = STREAM_MATCHERS[kind];
+  if (contentType && matcher.mime.test(contentType)) return true;
   try {
-    const parsed = new URL(url);
-    if (parsed.pathname.toLowerCase().endsWith('.m3u8')) {
-      return true;
-    }
+    if (new URL(url).pathname.toLowerCase().endsWith(matcher.ext)) return true;
   } catch {
     // fallback to regex
   }
-  return HLS_URL_REGEX.test(url);
+  return matcher.url.test(url);
+}
+
+export function isHlsNetworkRequest(url: string, contentType?: string): boolean {
+  return matchStreamRequest('hls', url, contentType);
 }
 
 export function isDashNetworkRequest(url: string, contentType?: string): boolean {
-  if (!url) return false;
-  const lower = url.toLowerCase();
-  if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
-    return false;
-  }
-  if (contentType && DASH_MIME_REGEX.test(contentType)) {
-    return true;
-  }
-  try {
-    const parsed = new URL(url);
-    if (parsed.pathname.toLowerCase().endsWith('.mpd')) {
-      return true;
-    }
-  } catch {
-    // fallback to regex
-  }
-  return DASH_URL_REGEX.test(url);
+  return matchStreamRequest('dash', url, contentType);
 }
 
 /** Classifies a network request as an HLS or DASH manifest, if it is one. */

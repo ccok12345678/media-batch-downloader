@@ -767,29 +767,18 @@ export interface ResolvedHlsPlaylists {
   outputContainer?: 'mp4' | 'webm';
 }
 
-export function collectSegmentHosts(playlists: Array<ParsedMediaPlaylist | undefined>): string[] {
-  const hosts = new Set<string>();
-  const add = (uri?: string): void => {
-    if (!uri) return;
-    try {
-      const host = new URL(uri).hostname;
-      if (host) hosts.add(host);
-    } catch {
-      // ignore unparsable URIs
-    }
-  };
+function collectSegmentHosts(playlists: Array<ParsedMediaPlaylist | undefined>): string[] {
+  const urls: Array<string | undefined> = [];
   for (const pl of playlists) {
     if (!pl) continue;
     for (const seg of pl.segments) {
-      add(seg.uri);
-      add(seg.map?.uri);
-      add(seg.key?.uri);
+      urls.push(seg.uri, seg.map?.uri, seg.key?.uri);
     }
   }
-  return Array.from(hosts);
+  return extractHostsFromUrls(urls);
 }
 
-function extractHostsFromUrls(urls: Array<string | undefined>): string[] {
+export function extractHostsFromUrls(urls: Array<string | undefined>): string[] {
   const hosts = new Set<string>();
   for (const uri of urls) {
     if (!uri) continue;
@@ -1115,7 +1104,15 @@ export async function muxResolvedPlaylistsToSink(
   const audioRefresher = audioPlaylist ? createPlaylistRefresher(audioPlaylist, fetcher) : undefined;
   let hasSeparateAudio = false;
 
-  if (outputContainer === 'webm') {
+  const isWebm = outputContainer === 'webm';
+  const containerLabel = isWebm ? 'WebM' : 'MP4';
+
+  let hasReceivedAnyData: () => boolean;
+  let onMissingSegment: (kind: 'video' | 'audio') => void;
+  let onSegmentData: (job: ScheduledSegmentJob, raw: Uint8Array) => Promise<void>;
+  let finalizeMuxer: () => Promise<{ totalBytes: number; durationSec: number; width?: number; height?: number }>;
+
+  if (isWebm) {
     const videoDemuxer = new WebmTrackStreamDemuxer(videoMaps.initMapCache);
     const audioDemuxer = audioMaps ? new WebmTrackStreamDemuxer(audioMaps.initMapCache) : null;
 
@@ -1147,95 +1144,58 @@ export async function muxResolvedPlaylistsToSink(
     if (initVideoTracks[0]) webmMuxer.registerVideoTrack(initVideoTracks[0]);
     if (initAudioTracks[0]) webmMuxer.registerAudioTrack(initAudioTracks[0]);
 
-    await streamSegmentsInOrder({
-      jobs: schedule,
-      concurrency,
-      maxReorderBufferBytes,
-      signal: options.signal,
-      waitIfPaused: options.waitIfPaused,
-      fetchJob: (job, segSignal) =>
-        fetchAndDecryptSegment({
-          seg: job.seg,
-          fetcher,
-          maxRetries,
-          signal: segSignal,
-          keyCache,
-          refreshPlaylist: job.kind === 'video' ? videoRefresher : audioRefresher,
-          missingBudget,
-        }),
-      onJobDownloaded: reportSegmentDone,
-      onJobReadyInOrder: async (job, raw) => {
-        if (raw === null) {
-          if (job.kind === 'video') {
-            videoDemuxer.markDiscontinuity();
-          } else {
-            audioDemuxer?.markDiscontinuity();
-          }
-          return;
+    hasReceivedAnyData = () =>
+      videoDemuxer.hasReceivedData() || Boolean(audioDemuxer?.hasReceivedData());
+    onMissingSegment = (kind) =>
+      kind === 'video' ? videoDemuxer.markDiscontinuity() : audioDemuxer?.markDiscontinuity();
+    onSegmentData = async (job, raw) => {
+      if (job.kind === 'video') {
+        const drained = videoDemuxer.demuxSegment(job.seg, job.segIndex, raw);
+        if (!drained) return;
+        // Register both track infos before appending blocks so single-file muxed WebM writes both tracks in header
+        if (drained.video) webmMuxer.registerVideoTrack(drained.video.info);
+        if (!audioPlaylist && drained.audio) webmMuxer.registerAudioTrack(drained.audio.info);
+        if (drained.video) await webmMuxer.appendVideoTrack(drained.video);
+        if (!audioPlaylist && drained.audio) await webmMuxer.appendAudioTrack(drained.audio);
+      } else if (audioDemuxer) {
+        const drained = audioDemuxer.demuxSegment(job.seg, job.segIndex, raw);
+        if (drained?.audio) {
+          hasSeparateAudio = true;
+          await webmMuxer.appendAudioTrack(drained.audio);
         }
-        if (job.kind === 'video') {
-          const drained = videoDemuxer.demuxSegment(job.seg, job.segIndex, raw);
-          if (!drained) return;
-          // Register both track infos before appending blocks so single-file muxed WebM writes both tracks in header
-          if (drained.video) webmMuxer.registerVideoTrack(drained.video.info);
-          if (!audioPlaylist && drained.audio) webmMuxer.registerAudioTrack(drained.audio.info);
-          if (drained.video) {
-            await webmMuxer.appendVideoTrack(drained.video);
-          }
-          if (!audioPlaylist && drained.audio) {
-            await webmMuxer.appendAudioTrack(drained.audio);
-          }
-        } else if (audioDemuxer) {
-          const drained = audioDemuxer.demuxSegment(job.seg, job.segIndex, raw);
-          if (drained?.audio) {
-            hasSeparateAudio = true;
-            await webmMuxer.appendAudioTrack(drained.audio);
-          }
-        }
-      },
-    });
+      }
+    };
+    finalizeMuxer = () => webmMuxer.finalize();
+  } else {
+    const videoDemuxer = new TrackStreamDemuxer(videoMaps.initMapCache, videoMaps.hasExplicitMaps);
+    const audioDemuxer = audioMaps
+      ? new TrackStreamDemuxer(audioMaps.initMapCache, audioMaps.hasExplicitMaps)
+      : null;
 
-    if (!videoDemuxer.hasReceivedData() && (!audioDemuxer || !audioDemuxer.hasReceivedData())) {
-      throw new Error('下載的所有分片皆為空資料');
+    const mp4Muxer = new StreamingMp4Muxer(options.sink);
+    if (selectedVariant) {
+      mp4Muxer.setFallbackVideoDimensions(selectedVariant.width, selectedVariant.height);
     }
 
-    emitProgress({
-      phase: 'muxing',
-      completedSegments: totalSegments,
-      totalSegments,
-      bytesReceived: getBytesReceived(),
-      speedBps: 0,
-      percent: 95,
-      detail: '正在寫入 WebM 索引並完成封裝…',
-    });
-
-    const finalized = await webmMuxer.finalize();
-
-    return {
-      totalBytes: finalized.totalBytes,
-      durationSec: finalized.durationSec,
-      width: finalized.width,
-      height: finalized.height,
-      selectedVariant,
-      segmentCount: totalSegments,
-      skippedSegments: missingBudget.skippedCount > 0 ? missingBudget.skippedCount : undefined,
-      isEncrypted: videoPlaylist.isEncrypted || Boolean(audioPlaylist?.isEncrypted),
-      hasSeparateAudio,
-      outputContainer: 'webm',
+    hasReceivedAnyData = () =>
+      videoDemuxer.hasReceivedData() || Boolean(audioDemuxer?.hasReceivedData());
+    onMissingSegment = (kind) =>
+      kind === 'video' ? videoDemuxer.markDiscontinuity() : audioDemuxer?.markDiscontinuity();
+    onSegmentData = async (job, raw) => {
+      if (job.kind === 'video') {
+        const drained = videoDemuxer.demuxSegment(job.seg, job.segIndex, raw);
+        if (!drained) return;
+        if (drained.video) await mp4Muxer.appendVideoTrack(drained.video);
+        if (!audioPlaylist && drained.audio) await mp4Muxer.appendAudioTrack(drained.audio);
+      } else if (audioDemuxer) {
+        const drained = audioDemuxer.demuxSegment(job.seg, job.segIndex, raw);
+        if (drained?.audio) {
+          hasSeparateAudio = true;
+          await mp4Muxer.appendAudioTrack(drained.audio);
+        }
+      }
     };
-  }
-
-  const videoDemuxer = new TrackStreamDemuxer(
-    videoMaps.initMapCache,
-    videoMaps.hasExplicitMaps
-  );
-  const audioDemuxer = audioMaps
-    ? new TrackStreamDemuxer(audioMaps.initMapCache, audioMaps.hasExplicitMaps)
-    : null;
-
-  const muxer = new StreamingMp4Muxer(options.sink);
-  if (selectedVariant) {
-    muxer.setFallbackVideoDimensions(selectedVariant.width, selectedVariant.height);
+    finalizeMuxer = () => mp4Muxer.finalize();
   }
 
   await streamSegmentsInOrder({
@@ -1257,33 +1217,14 @@ export async function muxResolvedPlaylistsToSink(
     onJobDownloaded: reportSegmentDone,
     onJobReadyInOrder: async (job, raw) => {
       if (raw === null) {
-        if (job.kind === 'video') {
-          videoDemuxer.markDiscontinuity();
-        } else {
-          audioDemuxer?.markDiscontinuity();
-        }
+        onMissingSegment(job.kind);
         return;
       }
-      if (job.kind === 'video') {
-        const drained = videoDemuxer.demuxSegment(job.seg, job.segIndex, raw);
-        if (!drained) return;
-        if (drained.video) {
-          await muxer.appendVideoTrack(drained.video);
-        }
-        if (!audioPlaylist && drained.audio) {
-          await muxer.appendAudioTrack(drained.audio);
-        }
-      } else if (audioDemuxer) {
-        const drained = audioDemuxer.demuxSegment(job.seg, job.segIndex, raw);
-        if (drained?.audio) {
-          hasSeparateAudio = true;
-          await muxer.appendAudioTrack(drained.audio);
-        }
-      }
+      await onSegmentData(job, raw);
     },
   });
 
-  if (!videoDemuxer.hasReceivedData() && (!audioDemuxer || !audioDemuxer.hasReceivedData())) {
+  if (!hasReceivedAnyData()) {
     throw new Error('下載的所有分片皆為空資料');
   }
 
@@ -1294,10 +1235,10 @@ export async function muxResolvedPlaylistsToSink(
     bytesReceived: getBytesReceived(),
     speedBps: 0,
     percent: 95,
-    detail: '正在寫入 MP4 索引並完成封裝…',
+    detail: `正在寫入 ${containerLabel} 索引並完成封裝…`,
   });
 
-  const finalized = await muxer.finalize();
+  const finalized = await finalizeMuxer();
 
   return {
     totalBytes: finalized.totalBytes,
@@ -1309,6 +1250,6 @@ export async function muxResolvedPlaylistsToSink(
     skippedSegments: missingBudget.skippedCount > 0 ? missingBudget.skippedCount : undefined,
     isEncrypted: videoPlaylist.isEncrypted || Boolean(audioPlaylist?.isEncrypted),
     hasSeparateAudio,
-    outputContainer: 'mp4',
+    outputContainer,
   };
 }

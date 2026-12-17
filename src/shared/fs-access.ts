@@ -47,53 +47,57 @@ function openHandleDb(): Promise<IDBDatabase> {
   });
 }
 
-export async function saveDirectoryHandle(
-  handle: FileSystemDirectoryHandle,
-  key = DEFAULT_LOCAL_DIR_KEY
-): Promise<void> {
+async function withHandleStore<T>(
+  mode: IDBTransactionMode,
+  errorMessage: string,
+  run: (store: IDBObjectStore, tx: IDBTransaction) => Promise<T>
+): Promise<T> {
   const db = await openHandleDb();
   try {
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).put(handle, key);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('儲存資料夾授權失敗'));
-    });
+    const tx = db.transaction(STORE_NAME, mode);
+    return await run(tx.objectStore(STORE_NAME), tx);
+  } catch (err) {
+    throw err instanceof Error ? err : new Error(errorMessage);
   } finally {
     db.close();
   }
+}
+
+function saveDirectoryHandle(
+  handle: FileSystemDirectoryHandle,
+  key = DEFAULT_LOCAL_DIR_KEY
+): Promise<void> {
+  return withHandleStore('readwrite', '儲存資料夾授權失敗', (store, tx) =>
+    new Promise<void>((resolve, reject) => {
+      store.put(handle, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('儲存資料夾授權失敗'));
+    })
+  );
 }
 
 export async function loadDirectoryHandle(
   key = DEFAULT_LOCAL_DIR_KEY
 ): Promise<FileSystemDirectoryHandle | null> {
   if (typeof indexedDB === 'undefined') return null;
-  const db = await openHandleDb();
-  try {
-    return await new Promise<FileSystemDirectoryHandle | null>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const req = tx.objectStore(STORE_NAME).get(key);
+  return withHandleStore('readonly', '讀取資料夾授權失敗', (store) =>
+    new Promise<FileSystemDirectoryHandle | null>((resolve, reject) => {
+      const req = store.get(key);
       req.onsuccess = () => resolve((req.result as FileSystemDirectoryHandle | undefined) ?? null);
       req.onerror = () => reject(req.error ?? new Error('讀取資料夾授權失敗'));
-    });
-  } finally {
-    db.close();
-  }
+    })
+  );
 }
 
 export async function clearDirectoryHandle(key = DEFAULT_LOCAL_DIR_KEY): Promise<void> {
   if (typeof indexedDB === 'undefined') return;
-  const db = await openHandleDb();
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).delete(key);
+  return withHandleStore('readwrite', '移除資料夾授權失敗', (store, tx) =>
+    new Promise<void>((resolve, reject) => {
+      store.delete(key);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error ?? new Error('移除資料夾授權失敗'));
-    });
-  } finally {
-    db.close();
-  }
+    })
+  );
 }
 
 export async function pickLocalDirectory(): Promise<FileSystemDirectoryHandle> {
@@ -134,27 +138,13 @@ export async function streamUrlToLocalDirectory(
   }
 
   const contentType = response.headers.get('content-type') || undefined;
+  const { dir, filename, finalPath } = await resolveDirectoryAndFilename(
+    rootHandle,
+    relativePath,
+    extFromMime(contentType)
+  );
 
-  const normalized = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
-  const segments = normalized.split('/').filter(Boolean);
-  const rawFile = segments.pop() || 'media';
-  const safeSubdir = sanitizeRelativeSubdir(segments.join('/'));
-
-  let filename = rawFile;
-  const hasExt = /\.[a-z0-9]{1,8}$/i.test(rawFile);
-  if (!hasExt) {
-    const inferred = extFromMime(contentType);
-    filename = sanitizeFilenameWithExt(rawFile, inferred);
-  }
-
-  let currentDir = rootHandle;
-  if (safeSubdir) {
-    for (const seg of safeSubdir.split('/')) {
-      currentDir = await currentDir.getDirectoryHandle(seg, { create: true });
-    }
-  }
-
-  const fileHandle = await currentDir.getFileHandle(filename, { create: true });
+  const fileHandle = await dir.getFileHandle(filename, { create: true });
   const writable = await fileHandle.createWritable();
 
   let bytesWritten = 0;
@@ -181,7 +171,7 @@ export async function streamUrlToLocalDirectory(
   }
 
   return {
-    finalPath: safeSubdir ? `${safeSubdir}/${filename}` : filename,
+    finalPath,
     bytesWritten,
   };
 }

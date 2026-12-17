@@ -32,7 +32,7 @@ async function writePendingIntents(intents: PendingFilenameIntent[]): Promise<vo
   });
 }
 
-export async function registerPendingFilenameIntent(
+async function registerPendingFilenameIntent(
   intent: Omit<PendingFilenameIntent, 'id' | 'createdAt'>
 ): Promise<string> {
   const id = `intent_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -46,7 +46,7 @@ export async function registerPendingFilenameIntent(
   return id;
 }
 
-export async function bindDownloadIdToIntent(
+async function bindDownloadIdToIntent(
   intentId: string,
   chromeDownloadId: number
 ): Promise<void> {
@@ -58,10 +58,54 @@ export async function bindDownloadIdToIntent(
   }
 }
 
-export async function removePendingIntent(intentId: string): Promise<void> {
+async function removePendingIntent(intentId: string): Promise<void> {
   const current = await readPendingIntents();
   const filtered = current.filter((i) => i.id !== intentId);
   await writePendingIntents(filtered);
+}
+
+/**
+ * Initiates a Chrome download with an associated pending filename intent so
+ * onDeterminingFilename consistently applies the sanitized relative path.
+ */
+export async function startTrackedDownload(params: {
+  url: string;
+  targetRelativePath?: string;
+  conflictAction?: ConflictAction;
+  saveAs?: boolean;
+}): Promise<number> {
+  const conflictAction = params.conflictAction ?? 'uniquify';
+  let intentId: string | null = null;
+
+  if (params.targetRelativePath) {
+    intentId = await registerPendingFilenameIntent({
+      url: params.url,
+      targetRelativePath: params.targetRelativePath,
+      conflictAction,
+    });
+  }
+
+  try {
+    const options: chrome.downloads.DownloadOptions = {
+      url: params.url,
+      conflictAction,
+      saveAs: Boolean(params.saveAs),
+    };
+    if (params.targetRelativePath) {
+      options.filename = params.targetRelativePath;
+    }
+
+    const downloadId = await chrome.downloads.download(options);
+    if (intentId) {
+      await bindDownloadIdToIntent(intentId, downloadId);
+    }
+    return downloadId;
+  } catch (err) {
+    if (intentId) {
+      await removePendingIntent(intentId);
+    }
+    throw err;
+  }
 }
 
 export function resolveFinalRelativePath(

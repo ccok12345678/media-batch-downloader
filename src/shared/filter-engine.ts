@@ -169,27 +169,29 @@ export function filterMediaItems(items: MediaItem[], config: FilterConfig): Filt
   return { items: filtered, errors };
 }
 
+function countByKey(items: MediaItem[], getKey: (item: MediaItem) => string): Array<[string, number]> {
+  const map = new Map<string, number>();
+  for (const item of items) {
+    const key = getKey(item);
+    map.set(key, (map.get(key) ?? 0) + 1);
+  }
+  return Array.from(map.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+}
+
 export function computeExtensionCounts(
   items: MediaItem[]
 ): Array<{ ext: string; count: number }> {
-  const map = new Map<string, number>();
-  for (const item of items) {
-    const ext = normalizeItemExt(item.ext);
-    map.set(ext, (map.get(ext) ?? 0) + 1);
-  }
-  return Array.from(map.entries())
-    .map(([ext, count]) => ({ ext, count }))
-    .sort((a, b) => b.count - a.count || a.ext.localeCompare(b.ext));
+  return countByKey(items, (item) => normalizeItemExt(item.ext)).map(([ext, count]) => ({
+    ext,
+    count,
+  }));
 }
 
 export function computeDomainCounts(
   items: MediaItem[]
 ): Array<{ domain: string; count: number }> {
-  const map = new Map<string, number>();
-  for (const item of items) {
-    map.set(item.domain, (map.get(item.domain) ?? 0) + 1);
-  }
-  return Array.from(map.entries())
-    .map(([domain, count]) => ({ domain, count }))
-    .sort((a, b) => b.count - a.count || a.domain.localeCompare(b.domain));
+  return countByKey(items, (item) => item.domain).map(([domain, count]) => ({
+    domain,
+    count,
+  }));
 }

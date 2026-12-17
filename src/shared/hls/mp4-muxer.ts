@@ -1,4 +1,5 @@
-import type { DemuxedAudioTrack, DemuxedVideoTrack } from './hls-types';
+import type { DemuxedAudioTrack, DemuxedSample, DemuxedVideoTrack } from './hls-types';
+import { parseH264SpsHighProfileFields } from './ts-demuxer';
 
 const MOVIE_TIMESCALE = 1000;
 
@@ -76,64 +77,6 @@ interface TrackHeaderFields {
   height: number;
 }
 
-function parseAvcSpsHighProfileFields(sps: Uint8Array): {
-  chromaFormatIdc: number;
-  bitDepthLumaMinus8: number;
-  bitDepthChromaMinus8: number;
-} {
-  const defaults = { chromaFormatIdc: 1, bitDepthLumaMinus8: 0, bitDepthChromaMinus8: 0 };
-  if (sps.byteLength < 5) return defaults;
-
-  // Strip emulation prevention bytes (00 00 03) from RBSP after 1-byte NALU header
-  const rbsp: number[] = [];
-  let zeroCount = 0;
-  for (let i = 1; i < sps.byteLength; i++) {
-    const b = sps[i];
-    if (zeroCount === 2 && b === 0x03) {
-      zeroCount = 0;
-      continue;
-    }
-    rbsp.push(b);
-    zeroCount = b === 0 ? zeroCount + 1 : 0;
-  }
-  if (rbsp.length < 4) return defaults;
-
-  let bitPos = 24; // skip profile_idc(8), constraint_flags(8), level_idc(8)
-  const readBit = (): number => {
-    const byteIdx = bitPos >>> 3;
-    if (byteIdx >= rbsp.length) return 0;
-    const bit = (rbsp[byteIdx] >>> (7 - (bitPos & 7))) & 1;
-    bitPos++;
-    return bit;
-  };
-  const readUE = (): number => {
-    let zeros = 0;
-    while (bitPos < rbsp.length * 8 && readBit() === 0 && zeros < 32) {
-      zeros++;
-    }
-    if (zeros === 0) return 0;
-    let suffix = 0;
-    for (let i = 0; i < zeros; i++) {
-      suffix = (suffix << 1) | readBit();
-    }
-    return (1 << zeros) - 1 + suffix;
-  };
-
-  readUE(); // seq_parameter_set_id
-  const chromaFormatIdc = readUE();
-  if (chromaFormatIdc === 3) {
-    readBit(); // separate_colour_plane_flag
-  }
-  const bitDepthLumaMinus8 = readUE();
-  const bitDepthChromaMinus8 = readUE();
-
-  return {
-    chromaFormatIdc: chromaFormatIdc <= 3 ? chromaFormatIdc : 1,
-    bitDepthLumaMinus8: bitDepthLumaMinus8 <= 6 ? bitDepthLumaMinus8 : 0,
-    bitDepthChromaMinus8: bitDepthChromaMinus8 <= 6 ? bitDepthChromaMinus8 : 0,
-  };
-}
-
 function buildAvcCBox(spsList: Uint8Array[], ppsList: Uint8Array[]): Uint8Array {
   const sps0 = spsList[0];
   const profileIdc = sps0 && sps0.byteLength > 1 ? sps0[1] : 0x64;
@@ -165,7 +108,7 @@ function buildAvcCBox(spsList: Uint8Array[], ppsList: Uint8Array[]): Uint8Array 
     (profileIdc === 100 || profileIdc === 110 || profileIdc === 122 || profileIdc === 144)
   ) {
     const { chromaFormatIdc, bitDepthLumaMinus8, bitDepthChromaMinus8 } =
-      parseAvcSpsHighProfileFields(sps0);
+      parseH264SpsHighProfileFields(sps0);
     parts.push(
       new Uint8Array([
         0xfc | (chromaFormatIdc & 0x03),
@@ -289,13 +232,14 @@ function buildAudioSampleEntry(track: DemuxedAudioTrack): Uint8Array {
   return box('mp4a', fixed, esds);
 }
 
+const IDENTITY_MATRIX = new Uint8Array([
+  0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x00, 0x00, 0x00,
+]);
+
 function buildMvhdBox(durationMs: number, nextTrackId: number): Uint8Array {
   const use64 = durationMs > 0xffffffff;
-  const matrix = new Uint8Array([
-    0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x00, 0x00, 0x00,
-  ]);
   const preDefined = new Uint8Array(24);
   const rateVolReserved = new Uint8Array([
     0x00, 0x01, 0x00, 0x00, // rate = 1.0
@@ -313,7 +257,7 @@ function buildMvhdBox(durationMs: number, nextTrackId: number): Uint8Array {
       u32(MOVIE_TIMESCALE),
       u64(durationMs),
       rateVolReserved,
-      matrix,
+      IDENTITY_MATRIX,
       preDefined,
       u32(nextTrackId)
     );
@@ -328,7 +272,7 @@ function buildMvhdBox(durationMs: number, nextTrackId: number): Uint8Array {
     u32(MOVIE_TIMESCALE),
     u32(durationMs),
     rateVolReserved,
-    matrix,
+    IDENTITY_MATRIX,
     preDefined,
     u32(nextTrackId)
   );
@@ -336,11 +280,6 @@ function buildMvhdBox(durationMs: number, nextTrackId: number): Uint8Array {
 
 function buildTkhdBox(track: TrackHeaderFields): Uint8Array {
   const use64 = track.durationInMovieUnits > 0xffffffff;
-  const matrix = new Uint8Array([
-    0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x00, 0x00, 0x00,
-  ]);
   const reserved8 = new Uint8Array(8);
   const layerAltVol = new Uint8Array([
     0, 0, // layer
@@ -364,7 +303,7 @@ function buildTkhdBox(track: TrackHeaderFields): Uint8Array {
       u64(track.durationInMovieUnits),
       reserved8,
       layerAltVol,
-      matrix,
+      IDENTITY_MATRIX,
       widthFixed,
       heightFixed
     );
@@ -381,7 +320,7 @@ function buildTkhdBox(track: TrackHeaderFields): Uint8Array {
     u32(track.durationInMovieUnits),
     reserved8,
     layerAltVol,
-    matrix,
+    IDENTITY_MATRIX,
     widthFixed,
     heightFixed
   );
@@ -898,6 +837,33 @@ export class StreamingMp4Muxer {
     if (height && height > 0) this.fallbackHeight = height;
   }
 
+  private async writeTrackChunk(
+    samples: DemuxedSample[],
+    table: CompactSampleTable,
+    chunks: StreamChunkRecord[]
+  ): Promise<void> {
+    if (samples.length === 0) return;
+
+    await this.ensureInitialized();
+
+    const chunkStartOffset = this.currentFileOffset;
+    for (let i = 0; i < samples.length; i++) {
+      const sample = samples[i];
+      const byteLen = sample.data.byteLength;
+      if (byteLen > 0) {
+        await this.sink.write(sample.data);
+      }
+      table.push(sample.dts, sample.pts, sample.duration, byteLen, sample.isKeyframe);
+      this.currentFileOffset += byteLen;
+      this.mdatPayloadBytes += byteLen;
+    }
+
+    chunks.push({
+      fileOffset: chunkStartOffset,
+      sampleCount: samples.length,
+    });
+  }
+
   async appendVideoTrack(track: DemuxedVideoTrack): Promise<void> {
     if (this.finalized) {
       throw new Error('StreamingMp4Muxer 已完成封裝，無法再寫入視訊資料');
@@ -925,27 +891,7 @@ export class StreamingMp4Muxer {
       }
     }
 
-    const samples = track.samples;
-    if (samples.length === 0) return;
-
-    await this.ensureInitialized();
-
-    const chunkStartOffset = this.currentFileOffset;
-    for (let i = 0; i < samples.length; i++) {
-      const sample = samples[i];
-      const byteLen = sample.data.byteLength;
-      if (byteLen > 0) {
-        await this.sink.write(sample.data);
-      }
-      this.videoTable.push(sample.dts, sample.pts, sample.duration, byteLen, sample.isKeyframe);
-      this.currentFileOffset += byteLen;
-      this.mdatPayloadBytes += byteLen;
-    }
-
-    this.videoChunks.push({
-      fileOffset: chunkStartOffset,
-      sampleCount: samples.length,
-    });
+    await this.writeTrackChunk(track.samples, this.videoTable, this.videoChunks);
   }
 
   async appendAudioTrack(track: DemuxedAudioTrack): Promise<void> {
@@ -974,27 +920,42 @@ export class StreamingMp4Muxer {
       }
     }
 
-    const samples = track.samples;
-    if (samples.length === 0) return;
+    await this.writeTrackChunk(track.samples, this.audioTable, this.audioChunks);
+  }
 
-    await this.ensureInitialized();
-
-    const chunkStartOffset = this.currentFileOffset;
-    for (let i = 0; i < samples.length; i++) {
-      const sample = samples[i];
-      const byteLen = sample.data.byteLength;
-      if (byteLen > 0) {
-        await this.sink.write(sample.data);
-      }
-      this.audioTable.push(sample.dts, sample.pts, sample.duration, byteLen, sample.isKeyframe);
-      this.currentFileOffset += byteLen;
-      this.mdatPayloadBytes += byteLen;
+  private buildStreamTrakBox(params: {
+    header: TrackHeaderFields;
+    stsdEntry: Uint8Array;
+    durations: Uint32Array;
+    cts?: Int32Array;
+    table: CompactSampleTable;
+    chunks: StreamChunkRecord[];
+    useCo64: boolean;
+  }): Uint8Array {
+    const { header, stsdEntry, durations, cts, table, chunks, useCo64 } = params;
+    const stsd = fullBox('stsd', 0, 0, u32(1), stsdEntry);
+    const stts = buildSttsBoxFromDurations(durations, table.count);
+    const stblParts: Uint8Array[] = [stsd, stts];
+    if (header.kind === 'video') {
+      const ctts = cts ? buildCttsBoxFromCts(cts, table.count) : null;
+      const stss = buildStssBoxFromKeyframes(table.isKeyframe, table.count);
+      if (ctts) stblParts.push(ctts);
+      if (stss) stblParts.push(stss);
     }
+    stblParts.push(
+      buildStreamStscBox(chunks),
+      buildStszBoxFromSizes(table.size, table.count),
+      buildStreamChunkOffsetBox(chunks, useCo64)
+    );
 
-    this.audioChunks.push({
-      fileOffset: chunkStartOffset,
-      sampleCount: samples.length,
-    });
+    const mediaHeader =
+      header.kind === 'video'
+        ? fullBox('vmhd', 0, 1, new Uint8Array(8))
+        : fullBox('smhd', 0, 0, new Uint8Array(4));
+    const dref = fullBox('dref', 0, 0, u32(1), fullBox('url ', 0, 1));
+    const minf = box('minf', mediaHeader, box('dinf', dref), box('stbl', ...stblParts));
+    const mdia = box('mdia', buildMdhdBox(header), buildHdlrBox(header.kind), minf);
+    return box('trak', buildTkhdBox(header), mdia);
   }
 
   async finalize(): Promise<StreamingMp4FinalizeResult> {
@@ -1106,33 +1067,17 @@ export class StreamingMp4Muxer {
         height: v.height || 720,
       };
 
-      const stsdEntry = buildVisualSampleEntry({
-        ...v,
-        width: header.width,
-        height: header.height,
-        samples: [],
-      });
-
-      const stsd = fullBox('stsd', 0, 0, u32(1), stsdEntry);
-      const stts = buildSttsBoxFromDurations(durations, this.videoTable.count);
-      const ctts = buildCttsBoxFromCts(cts, this.videoTable.count);
-      const stss = buildStssBoxFromKeyframes(this.videoTable.isKeyframe, this.videoTable.count);
-      const stsc = buildStreamStscBox(this.videoChunks);
-      const stsz = buildStszBoxFromSizes(this.videoTable.size, this.videoTable.count);
-      const chunkOffsets = buildStreamChunkOffsetBox(this.videoChunks, useCo64);
-
-      const stblParts: Uint8Array[] = [stsd, stts];
-      if (ctts) stblParts.push(ctts);
-      if (stss) stblParts.push(stss);
-      stblParts.push(stsc, stsz, chunkOffsets);
-
-      const urlBox = fullBox('url ', 0, 1);
-      const dref = fullBox('dref', 0, 0, u32(1), urlBox);
-      const dinf = box('dinf', dref);
-      const stbl = box('stbl', ...stblParts);
-      const minf = box('minf', fullBox('vmhd', 0, 1, new Uint8Array(8)), dinf, stbl);
-      const mdia = box('mdia', buildMdhdBox(header), buildHdlrBox('video'), minf);
-      trakBoxes.push(box('trak', buildTkhdBox(header), mdia));
+      trakBoxes.push(
+        this.buildStreamTrakBox({
+          header,
+          stsdEntry: buildVisualSampleEntry({ ...v, width: header.width, height: header.height, samples: [] }),
+          durations,
+          cts,
+          table: this.videoTable,
+          chunks: this.videoChunks,
+          useCo64,
+        })
+      );
     }
 
     if (hasAudio) {
@@ -1160,24 +1105,16 @@ export class StreamingMp4Muxer {
         height: 0,
       };
 
-      const stsdEntry = buildAudioSampleEntry({
-        ...a,
-        samples: [],
-      });
-
-      const stsd = fullBox('stsd', 0, 0, u32(1), stsdEntry);
-      const stts = buildSttsBoxFromDurations(durations, this.audioTable.count);
-      const stsc = buildStreamStscBox(this.audioChunks);
-      const stsz = buildStszBoxFromSizes(this.audioTable.size, this.audioTable.count);
-      const chunkOffsets = buildStreamChunkOffsetBox(this.audioChunks, useCo64);
-
-      const urlBox = fullBox('url ', 0, 1);
-      const dref = fullBox('dref', 0, 0, u32(1), urlBox);
-      const dinf = box('dinf', dref);
-      const stbl = box('stbl', stsd, stts, stsc, stsz, chunkOffsets);
-      const minf = box('minf', fullBox('smhd', 0, 0, new Uint8Array(4)), dinf, stbl);
-      const mdia = box('mdia', buildMdhdBox(header), buildHdlrBox('audio'), minf);
-      trakBoxes.push(box('trak', buildTkhdBox(header), mdia));
+      trakBoxes.push(
+        this.buildStreamTrakBox({
+          header,
+          stsdEntry: buildAudioSampleEntry({ ...a, samples: [] }),
+          durations,
+          table: this.audioTable,
+          chunks: this.audioChunks,
+          useCo64,
+        })
+      );
     }
 
     const mvhd = buildMvhdBox(movieDurationMs, nextTrackId);

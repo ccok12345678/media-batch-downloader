@@ -1,5 +1,11 @@
 <script setup lang="ts">
 import { ref } from 'vue';
+import {
+  appendSubdirTokenValue,
+  appendTemplateTokenValue,
+  NAME_TOKENS,
+  PATH_TOKENS,
+} from '@/shared/rename-engine';
 import { useMediaStore } from '../stores/mediaStore';
 
 const emit = defineEmits<{
@@ -10,24 +16,13 @@ const mediaStore = useMediaStore();
 const showConfigDrawer = ref(false);
 const previewDialogRef = ref<HTMLDialogElement | null>(null);
 
-const PATH_TOKENS = ['{date}', '{domain}', '{tabTitle}', '{type}'];
-const NAME_TOKENS = ['{name}', '{index:03d}', '{tabTitle}', '{domain}', '{date}', '{width}x{height}'];
-
 function appendPathToken(token: string): void {
-  const cur = mediaStore.locationConfig.subdir.trim();
-  if (!cur) {
-    mediaStore.locationConfig.subdir = token;
-  } else if (cur.endsWith('/')) {
-    mediaStore.locationConfig.subdir = `${cur}${token}`;
-  } else {
-    mediaStore.locationConfig.subdir = `${cur}/${token}`;
-  }
+  mediaStore.locationConfig.subdir = appendSubdirTokenValue(mediaStore.locationConfig.subdir, token);
 }
 
 function appendNameToken(token: string): void {
   mediaStore.renameConfig.enabled = true;
-  const cur = mediaStore.renameConfig.template;
-  mediaStore.renameConfig.template = cur ? `${cur}_${token}` : token;
+  mediaStore.renameConfig.template = appendTemplateTokenValue(mediaStore.renameConfig.template, token);
 }
 
 function selectRecentSubdir(event: Event): void {

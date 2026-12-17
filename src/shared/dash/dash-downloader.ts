@@ -6,6 +6,7 @@
 
 import {
   defaultFetcher,
+  extractHostsFromUrls,
   fetchBinary,
   fetchTextPlaylistWithUrl,
   muxResolvedPlaylistsToSink,
@@ -22,6 +23,7 @@ import {
   expandRepresentationSegments,
   parseMpd,
   parseSidx,
+  sortVideoReps,
   type DashContainerFormat,
   type DashPeriod,
   type DashRepresentation,
@@ -146,15 +148,7 @@ function periodRepresentations(
       ...others,
     ];
   }
-  return sets
-    .flatMap((a) => filterContainer(a.representations))
-    .sort((a, b) => {
-      const areaA = (a.width ?? 0) * (a.height ?? 0);
-      const areaB = (b.width ?? 0) * (b.height ?? 0);
-      if (areaB !== areaA) return areaB - areaA;
-      if (b.bandwidth !== a.bandwidth) return b.bandwidth - a.bandwidth;
-      return Number(a.container === 'webm') - Number(b.container === 'webm');
-    });
+  return sortVideoReps(sets.flatMap((a) => filterContainer(a.representations)));
 }
 
 async function resolveRepresentationSegments(
@@ -378,21 +372,13 @@ export async function downloadAndMuxDashToSink(
   const mpd = parseMpd(text, finalUrl);
 
   if (options.onSegmentHosts) {
-    const baseHosts = new Set<string>();
-    for (const period of mpd.periods) {
-      for (const as of period.adaptationSets) {
-        for (const rep of as.representations) {
-          try {
-            const host = new URL(rep.addressing.baseUrl).hostname;
-            if (host) baseHosts.add(host);
-          } catch {
-            // ignore
-          }
-        }
-      }
-    }
-    if (baseHosts.size > 0) {
-      await options.onSegmentHosts(Array.from(baseHosts));
+    const baseHosts = extractHostsFromUrls(
+      mpd.periods.flatMap((p) =>
+        p.adaptationSets.flatMap((as) => as.representations.map((r) => r.addressing.baseUrl))
+      )
+    );
+    if (baseHosts.length > 0) {
+      await options.onSegmentHosts(baseHosts);
     }
   }
 

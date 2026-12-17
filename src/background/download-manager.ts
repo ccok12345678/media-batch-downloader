@@ -9,12 +9,7 @@ import {
   recordRecentSubdir,
   saveDownloadQueueState,
 } from '../shared/storage';
-import {
-  bindDownloadIdToIntent,
-  registerPendingFilenameIntent,
-  removePendingIntent,
-  resolveFinalRelativePath,
-} from './filename-resolver';
+import { resolveFinalRelativePath, startTrackedDownload } from './filename-resolver';
 import { checkTabScannable } from '../shared/url-utils';
 
 // In-flight serialization guard for a single SW awake cycle (all durable state lives in chrome.storage.session)
@@ -94,25 +89,17 @@ async function startTaskDownload(
   task.error = undefined;
   await saveDownloadQueueState(state);
 
-  const intentId = await registerPendingFilenameIntent({
-    url: task.url,
-    targetRelativePath: task.targetRelativePath,
-    conflictAction: task.conflictAction,
-  });
-
   try {
-    const downloadId = await chrome.downloads.download({
+    const downloadId = await startTrackedDownload({
       url: task.url,
-      filename: task.targetRelativePath,
+      targetRelativePath: task.targetRelativePath,
       conflictAction: task.conflictAction,
       saveAs: false,
     });
     task.chromeDownloadId = downloadId;
     state.downloadIdMap[downloadId] = task.taskId;
-    await bindDownloadIdToIntent(intentId, downloadId);
     await saveDownloadQueueState(state);
   } catch (err) {
-    await removePendingIntent(intentId);
     task.status = 'failed';
     task.error = err instanceof Error ? err.message : String(err);
     await saveDownloadQueueState(state);
@@ -463,27 +450,15 @@ export async function controlDownloadQueue(payload: {
         }
 
         const resolvedPath = resolveFinalRelativePath(task.targetRelativePath, payloadData.mime);
-        const intentId = await registerPendingFilenameIntent({
+        const downloadId = await startTrackedDownload({
           url: payloadData.dataUrl,
           targetRelativePath: resolvedPath,
           conflictAction: task.conflictAction,
+          saveAs: false,
         });
-
-        try {
-          const downloadId = await chrome.downloads.download({
-            url: payloadData.dataUrl,
-            filename: resolvedPath,
-            conflictAction: task.conflictAction,
-            saveAs: false,
-          });
-          task.chromeDownloadId = downloadId;
-          task.totalBytes = payloadData.size;
-          state.downloadIdMap[downloadId] = task.taskId;
-          await bindDownloadIdToIntent(intentId, downloadId);
-        } catch (dlErr) {
-          await removePendingIntent(intentId);
-          throw dlErr;
-        }
+        task.chromeDownloadId = downloadId;
+        task.totalBytes = payloadData.size;
+        state.downloadIdMap[downloadId] = task.taskId;
       } catch (err) {
         task.status = 'failed';
         task.error = `分頁重試失敗：${err instanceof Error ? err.message : String(err)}`;

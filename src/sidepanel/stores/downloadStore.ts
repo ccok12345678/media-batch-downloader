@@ -13,8 +13,13 @@ import {
   type LocalWritableTarget,
   type OpfsTempWritableHandle,
 } from '@/shared/fs-access';
-import { extractDomain } from '@/shared/url-utils';
-import { sendRuntimeMessage } from '../utils/runtime';
+import {
+  allocateRefererRuleId,
+  clearHlsRefererRule,
+  expandRuleDomains,
+  sendRuntimeMessage,
+  setHlsRefererRule,
+} from '../utils/runtime';
 
 interface LiveProgressSample {
   bytesReceived: number;
@@ -83,31 +88,6 @@ interface PendingBlobDownload {
 }
 
 const HLS_MAX_CONCURRENT_JOBS = 1;
-let nextRuleSeq = 1;
-
-function expandRuleDomains(urlsOrHosts: Array<string | undefined>): string[] {
-  const domains = new Set<string>();
-  const addHost = (raw?: string): void => {
-    if (!raw) return;
-    let host = '';
-    if (/^https?:\/\//i.test(raw)) {
-      host = extractDomain(raw);
-    } else if (!raw.includes('/') && !raw.includes(' ') && raw.includes('.')) {
-      host = raw.trim().toLowerCase();
-    }
-    if (!host || host === 'data-url' || host === 'unknown') return;
-    domains.add(host);
-    // Also add parent eTLD+1 candidate (last 2 labels) so sibling CDN subdomains get Referer too
-    const parts = host.split('.');
-    if (parts.length >= 3) {
-      domains.add(parts.slice(-2).join('.'));
-    }
-  };
-  for (const item of urlsOrHosts) {
-    addHost(item);
-  }
-  return Array.from(domains);
-}
 
 export const useDownloadStore = defineStore('downloads', () => {
   const chromeTasks = ref<DownloadTask[]>([]);
@@ -408,7 +388,7 @@ export const useDownloadStore = defineStore('downloads', () => {
   async function executeHlsTask(task: HlsUiTask): Promise<void> {
     const existingCtrl = hlsControllers.get(task.taskId);
     const localDirHandle = existingCtrl?.localDirHandle ?? null;
-    const ruleId = 90_000 + (nextRuleSeq++ % 4000);
+    const ruleId = allocateRefererRuleId();
     const abort = new AbortController();
     const ctrl: HlsRuntimeController = {
       abort,
@@ -446,6 +426,41 @@ export const useDownloadStore = defineStore('downloads', () => {
       memoryFallbackSink: null,
     };
 
+    const disposeSinks = async (): Promise<void> => {
+      if (sinkState.localTarget) {
+        await sinkState.localTarget.cleanupOnAbort().catch(() => {});
+        sinkState.localTarget = null;
+      }
+      if (sinkState.opfsTemp) {
+        await sinkState.opfsTemp.dispose().catch(() => {});
+        sinkState.opfsTemp = null;
+      }
+      if (sinkState.memoryFallbackSink) {
+        await sinkState.memoryFallbackSink.abort().catch(() => {});
+        sinkState.memoryFallbackSink = null;
+      }
+    };
+
+    const triggerBlobDownload = async (
+      blob: Blob,
+      cleanup?: () => Promise<void>
+    ): Promise<void> => {
+      const blobUrl = URL.createObjectURL(blob);
+      try {
+        const downloadId = await chrome.downloads.download({
+          url: blobUrl,
+          filename: task.targetRelativePath,
+          conflictAction: task.conflictAction,
+          saveAs: Boolean(task.saveAs),
+        });
+        task.chromeDownloadId = downloadId;
+        await registerPendingBlobDownload(downloadId, blobUrl, cleanup);
+      } catch (dlErr) {
+        URL.revokeObjectURL(blobUrl);
+        throw dlErr;
+      }
+    };
+
     const ensureRefererRuleFor = async (urlsOrHosts: Array<string | undefined>): Promise<void> => {
       if (!task.hlsReferer) return;
       const expanded = expandRuleDomains(urlsOrHosts);
@@ -457,14 +472,7 @@ export const useDownloadStore = defineStore('downloads', () => {
         }
       }
       if (!added || installedRuleDomains.size === 0) return;
-      await sendRuntimeMessage({
-        type: 'SET_HLS_REFERER_RULE',
-        payload: {
-          ruleId,
-          domains: Array.from(installedRuleDomains),
-          referer: task.hlsReferer,
-        },
-      }).catch(() => {});
+      await setHlsRefererRule(ruleId, Array.from(installedRuleDomains), task.hlsReferer);
       refererRuleInstalled = true;
     };
 
@@ -535,18 +543,7 @@ export const useDownloadStore = defineStore('downloads', () => {
           });
 
       if (abort.signal.aborted) {
-        if (sinkState.localTarget) {
-          await sinkState.localTarget.cleanupOnAbort();
-          sinkState.localTarget = null;
-        }
-        if (sinkState.opfsTemp) {
-          await sinkState.opfsTemp.dispose();
-          sinkState.opfsTemp = null;
-        }
-        if (sinkState.memoryFallbackSink) {
-          await sinkState.memoryFallbackSink.abort();
-          sinkState.memoryFallbackSink = null;
-        }
+        await disposeSinks();
         task.status = 'cancelled';
         task.hlsDetail = '已取消';
         return;
@@ -562,50 +559,21 @@ export const useDownloadStore = defineStore('downloads', () => {
       task.totalBytes = result.totalBytes;
 
       if (sinkState.localTarget) {
-        task.bytesReceived = result.totalBytes;
-        task.totalBytes = result.totalBytes;
         sinkState.localTarget = null;
       } else if (sinkState.opfsTemp) {
         const tempHandle = sinkState.opfsTemp;
         const file = await tempHandle.getFile();
-        const blobUrl = URL.createObjectURL(file);
-        try {
-          const downloadId = await chrome.downloads.download({
-            url: blobUrl,
-            filename: task.targetRelativePath,
-            conflictAction: task.conflictAction,
-            saveAs: Boolean(task.saveAs),
-          });
-          task.chromeDownloadId = downloadId;
-          sinkState.opfsTemp = null; // Ownership transferred to pendingBlobDownloads cleanup
-          await registerPendingBlobDownload(downloadId, blobUrl, () => tempHandle.dispose());
-        } catch (dlErr) {
-          URL.revokeObjectURL(blobUrl);
-          throw dlErr;
-        }
-        task.bytesReceived = result.totalBytes;
+        await triggerBlobDownload(file, () => tempHandle.dispose());
+        sinkState.opfsTemp = null; // Ownership transferred to pendingBlobDownloads cleanup
       } else if (sinkState.memoryFallbackSink) {
         const blob = sinkState.memoryFallbackSink.toBlob(
           resolvedContainer === 'webm' ? 'video/webm' : 'video/mp4'
         );
         await sinkState.memoryFallbackSink.abort();
         sinkState.memoryFallbackSink = null;
-        const blobUrl = URL.createObjectURL(blob);
-        try {
-          const downloadId = await chrome.downloads.download({
-            url: blobUrl,
-            filename: task.targetRelativePath,
-            conflictAction: task.conflictAction,
-            saveAs: Boolean(task.saveAs),
-          });
-          task.chromeDownloadId = downloadId;
-          await registerPendingBlobDownload(downloadId, blobUrl);
-        } catch (dlErr) {
-          URL.revokeObjectURL(blobUrl);
-          throw dlErr;
-        }
-        task.bytesReceived = result.totalBytes;
+        await triggerBlobDownload(blob);
       }
+      task.bytesReceived = result.totalBytes;
 
       task.status = 'completed';
       task.hlsPercent = 100;
@@ -614,15 +582,7 @@ export const useDownloadStore = defineStore('downloads', () => {
       task.hlsDetail = `已完成合併（${result.segmentCount} 分片${result.isEncrypted ? ' · AES-128' : ''}${skippedNote}）`;
       task.completedAt = Date.now();
     } catch (err) {
-      if (sinkState.localTarget) {
-        await sinkState.localTarget.cleanupOnAbort().catch(() => {});
-      }
-      if (sinkState.opfsTemp) {
-        await sinkState.opfsTemp.dispose().catch(() => {});
-      }
-      if (sinkState.memoryFallbackSink) {
-        await sinkState.memoryFallbackSink.abort().catch(() => {});
-      }
+      await disposeSinks();
 
       if (abort.signal.aborted || (err as { name?: string })?.name === 'AbortError') {
         task.status = 'cancelled';
@@ -639,10 +599,7 @@ export const useDownloadStore = defineStore('downloads', () => {
         hlsControllers.delete(task.taskId);
       }
       if (refererRuleInstalled) {
-        await sendRuntimeMessage({
-          type: 'CLEAR_HLS_REFERER_RULE',
-          payload: { ruleId },
-        }).catch(() => {});
+        await clearHlsRefererRule(ruleId);
       }
       pumpHlsQueue();
     }

@@ -52,7 +52,13 @@ import {
   normalizeUrl,
   resolveStreamReferer,
 } from '@/shared/url-utils';
-import { sendRuntimeMessage } from '../utils/runtime';
+import {
+  allocateRefererRuleId,
+  clearHlsRefererRule,
+  expandRuleDomains,
+  sendRuntimeMessage,
+  setHlsRefererRule,
+} from '../utils/runtime';
 import { useDownloadStore } from './downloadStore';
 
 interface HlsProbeState {
@@ -60,8 +66,6 @@ interface HlsProbeState {
   error?: string;
   result?: HlsProbeResult;
 }
-
-let probeRuleSeq = 1;
 
 export const useMediaStore = defineStore('media', () => {
   const rawItems = ref<MediaItem[]>([]);
@@ -773,18 +777,13 @@ export const useMediaStore = defineStore('media', () => {
       [item.id]: { loading: true },
     };
 
-    const ruleId = 95_000 + (probeRuleSeq++ % 3000);
+    const ruleId = allocateRefererRuleId(95_000, 3_000);
     let ruleInstalled = false;
     try {
       const referer = item.hlsReferer || item.primaryTabUrl;
-      const host = extractDomain(item.url);
-      if (referer && host && host !== 'data-url') {
-        const parts = host.split('.');
-        const domains = !automatic && parts.length >= 3 ? [host, parts.slice(-2).join('.')] : [host];
-        await sendRuntimeMessage({
-          type: 'SET_HLS_REFERER_RULE',
-          payload: { ruleId, domains, referer },
-        }).catch(() => {});
+      const domains = referer ? expandRuleDomains([item.url], !automatic) : [];
+      if (referer && domains.length > 0) {
+        await setHlsRefererRule(ruleId, domains, referer);
         ruleInstalled = true;
       }
 
@@ -814,10 +813,7 @@ export const useMediaStore = defineStore('media', () => {
       return null;
     } finally {
       if (ruleInstalled) {
-        await sendRuntimeMessage({
-          type: 'CLEAR_HLS_REFERER_RULE',
-          payload: { ruleId },
-        }).catch(() => {});
+        await clearHlsRefererRule(ruleId);
       }
     }
   }
@@ -911,6 +907,26 @@ export const useMediaStore = defineStore('media', () => {
     }
   }
 
+  function buildHlsEnqueueInput(
+    item: MediaItem,
+    targetRelativePath: string,
+    opts?: { saveAs?: boolean; localDirHandle?: FileSystemDirectoryHandle | null }
+  ) {
+    return {
+      mediaId: item.id,
+      url: item.url,
+      targetRelativePath,
+      conflictAction: locationConfig.value.conflictAction,
+      sourceTabId: item.sourceTabIds[0],
+      streamType: getStreamType(item) ?? ('hls' as const),
+      outputContainer: getStreamOutputContainer(item),
+      hlsReferer: item.hlsReferer || item.primaryTabUrl,
+      variantUri: selectedHlsVariant.value[item.id],
+      saveAs: opts?.saveAs,
+      localDirHandle: opts?.localDirHandle,
+    };
+  }
+
   async function downloadSingleItem(item: MediaItem, saveAs = false): Promise<void> {
     if (item.restricted) {
       showToast('error', item.restrictionReason || '此媒體暫不支援直接下載');
@@ -928,21 +944,13 @@ export const useMediaStore = defineStore('media', () => {
     // Frontend HLS / DASH download + MP4/WebM remux path
     const streamType = getStreamType(item);
     if (streamType) {
-      const outputContainer = getStreamOutputContainer(item);
       const downloadStore = useDownloadStore();
-      const task = downloadStore.enqueueHlsDownload({
-        mediaId: item.id,
-        url: item.url,
-        targetRelativePath: targetPath,
-        conflictAction: locationConfig.value.conflictAction,
-        sourceTabId: item.sourceTabIds[0],
-        streamType,
-        outputContainer,
-        hlsReferer: item.hlsReferer || item.primaryTabUrl,
-        variantUri: selectedHlsVariant.value[item.id],
-        saveAs,
-        localDirHandle: downloadMode.value === 'local_fs' ? localDirHandle.value : null,
-      });
+      const task = downloadStore.enqueueHlsDownload(
+        buildHlsEnqueueInput(item, targetPath, {
+          saveAs,
+          localDirHandle: downloadMode.value === 'local_fs' ? localDirHandle.value : null,
+        })
+      );
       if (locationConfig.value.subdir.trim()) {
         recentSubdirs.value = await recordRecentSubdir(locationConfig.value.subdir);
       }
@@ -1030,18 +1038,9 @@ export const useMediaStore = defineStore('media', () => {
 
         if (hlsTargets.length > 0) {
           downloadStore.enqueueHlsBatch(
-            hlsTargets.map(({ item, targetRelativePath }) => ({
-              mediaId: item.id,
-              url: item.url,
-              targetRelativePath,
-              conflictAction: locationConfig.value.conflictAction,
-              sourceTabId: item.sourceTabIds[0],
-              streamType: getStreamType(item) ?? 'hls',
-              outputContainer: getStreamOutputContainer(item),
-              hlsReferer: item.hlsReferer || item.primaryTabUrl,
-              variantUri: selectedHlsVariant.value[item.id],
-              localDirHandle: dirHandle,
-            }))
+            hlsTargets.map(({ item, targetRelativePath }) =>
+              buildHlsEnqueueInput(item, targetRelativePath, { localDirHandle: dirHandle })
+            )
           );
         }
 
@@ -1089,17 +1088,9 @@ export const useMediaStore = defineStore('media', () => {
 
       if (hlsTargets.length > 0) {
         downloadStore.enqueueHlsBatch(
-          hlsTargets.map(({ item, targetRelativePath }) => ({
-            mediaId: item.id,
-            url: item.url,
-            targetRelativePath,
-            conflictAction: locationConfig.value.conflictAction,
-            sourceTabId: item.sourceTabIds[0],
-            streamType: getStreamType(item) ?? 'hls',
-            outputContainer: getStreamOutputContainer(item),
-            hlsReferer: item.hlsReferer || item.primaryTabUrl,
-            variantUri: selectedHlsVariant.value[item.id],
-          }))
+          hlsTargets.map(({ item, targetRelativePath }) =>
+            buildHlsEnqueueInput(item, targetRelativePath)
+          )
         );
       }
 
@@ -1211,6 +1202,8 @@ export const useMediaStore = defineStore('media', () => {
     invertFilteredSelection,
     inspectHlsVariants,
     setSelectedHlsVariant,
+    getStreamType,
+    getStreamOutputContainer,
     bindLiveHlsWatcher,
     unbindLiveHlsWatcher,
     downloadSingleItem,

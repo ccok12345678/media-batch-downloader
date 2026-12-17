@@ -10,6 +10,12 @@ import {
   STORAGE_KEYS,
 } from '@/shared/storage';
 import { parseSettingsBundle, serializeSettingsBundle } from '@/shared/settings-io';
+import {
+  appendSubdirTokenValue,
+  appendTemplateTokenValue,
+  NAME_TOKENS,
+  PATH_TOKENS,
+} from '@/shared/rename-engine';
 import type { FilterPreset, UserSettings } from '@/shared/types';
 
 const settings = ref<UserSettings>(structuredClone(DEFAULT_USER_SETTINGS));
@@ -17,9 +23,6 @@ const recentSubdirs = ref<string[]>([]);
 const filterPresets = ref<FilterPreset[]>([]);
 const importFileInputRef = ref<HTMLInputElement | null>(null);
 const notice = ref<{ type: 'ok' | 'error'; message: string } | null>(null);
-
-const PATH_TOKENS = ['{date}', '{domain}', '{tabTitle}', '{type}'];
-const NAME_TOKENS = ['{name}', '{index:03d}', '{tabTitle}', '{domain}', '{date}', '{width}x{height}'];
 
 function showNotice(type: 'ok' | 'error', message: string): void {
   notice.value = { type, message };
@@ -40,17 +43,17 @@ onMounted(async () => {
 });
 
 function appendSubdirToken(token: string): void {
-  const cur = settings.value.defaultLocation.subdir.trim();
-  settings.value.defaultLocation.subdir = cur
-    ? cur.endsWith('/')
-      ? `${cur}${token}`
-      : `${cur}/${token}`
-    : token;
+  settings.value.defaultLocation.subdir = appendSubdirTokenValue(
+    settings.value.defaultLocation.subdir,
+    token
+  );
 }
 
 function appendTemplateToken(token: string): void {
-  const cur = settings.value.defaultRename.template;
-  settings.value.defaultRename.template = cur ? `${cur}_${token}` : token;
+  settings.value.defaultRename.template = appendTemplateTokenValue(
+    settings.value.defaultRename.template,
+    token
+  );
 }
 
 async function handleSave(): Promise<void> {

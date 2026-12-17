@@ -6,12 +6,7 @@ import {
   type ScanStreamRequest,
 } from '../shared/types';
 import { invalidateTabScanState, listScannableTabs, scanTabs } from './tab-scanner';
-import {
-  bindDownloadIdToIntent,
-  handleDeterminingFilename,
-  registerPendingFilenameIntent,
-  removePendingIntent,
-} from './filename-resolver';
+import { handleDeterminingFilename, startTrackedDownload } from './filename-resolver';
 import {
   controlDownloadQueue,
   enqueueBatchDownload,
@@ -70,22 +65,31 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 // Passive HLS (.m3u8) / DASH (.mpd) manifest network sniffer (MV3 non-blocking webRequest)
 // Only record successful (2xx) responses so 404 probes and pre-redirect 3xx URLs are excluded.
+function handleStreamWebRequestResponse(details: {
+  tabId: number;
+  statusCode: number;
+  url: string;
+  initiator?: string;
+  responseHeaders?: chrome.webRequest.HttpHeader[];
+}): void {
+  if (details.tabId < 0 || details.statusCode < 200 || details.statusCode >= 300) return;
+  const contentType = extractContentTypeHeader(details.responseHeaders);
+  const streamType = detectStreamNetworkRequest(details.url, contentType);
+  if (streamType) {
+    void recordCapturedHlsStream({
+      tabId: details.tabId,
+      url: details.url,
+      initiator: details.initiator,
+      mimeType: contentType,
+      streamType,
+    });
+  }
+}
+
 if (chrome.webRequest?.onHeadersReceived) {
   chrome.webRequest.onHeadersReceived.addListener(
     (details) => {
-      if (details.tabId < 0) return undefined;
-      if (details.statusCode < 200 || details.statusCode >= 300) return undefined;
-      const contentType = extractContentTypeHeader(details.responseHeaders);
-      const streamType = detectStreamNetworkRequest(details.url, contentType);
-      if (streamType) {
-        void recordCapturedHlsStream({
-          tabId: details.tabId,
-          url: details.url,
-          initiator: details.initiator,
-          mimeType: contentType,
-          streamType,
-        });
-      }
+      handleStreamWebRequestResponse(details);
       return undefined;
     },
     { urls: ['<all_urls>'] },
@@ -96,19 +100,7 @@ if (chrome.webRequest?.onHeadersReceived) {
 if (chrome.webRequest?.onCompleted) {
   chrome.webRequest.onCompleted.addListener(
     (details) => {
-      if (details.tabId < 0 || !details.fromCache) return;
-      if (details.statusCode < 200 || details.statusCode >= 300) return;
-      const contentType = extractContentTypeHeader(details.responseHeaders);
-      const streamType = detectStreamNetworkRequest(details.url, contentType);
-      if (streamType) {
-        void recordCapturedHlsStream({
-          tabId: details.tabId,
-          url: details.url,
-          initiator: details.initiator,
-          mimeType: contentType,
-          streamType,
-        });
-      }
+      if (details.fromCache) handleStreamWebRequestResponse(details);
     },
     { urls: ['<all_urls>'] },
     ['responseHeaders']
@@ -201,46 +193,6 @@ chrome.runtime.onConnect.addListener((port) => {
 
 void configureSidePanelBehavior();
 
-async function initiateTrackedSingleDownload(params: {
-  url: string;
-  targetRelativePath?: string;
-  conflictAction?: 'uniquify' | 'overwrite' | 'prompt';
-  saveAs?: boolean;
-}): Promise<number> {
-  const conflictAction = params.conflictAction ?? 'uniquify';
-  let intentId: string | null = null;
-
-  if (params.targetRelativePath) {
-    intentId = await registerPendingFilenameIntent({
-      url: params.url,
-      targetRelativePath: params.targetRelativePath,
-      conflictAction,
-    });
-  }
-
-  try {
-    const options: chrome.downloads.DownloadOptions = {
-      url: params.url,
-      conflictAction,
-      saveAs: Boolean(params.saveAs),
-    };
-    if (params.targetRelativePath) {
-      options.filename = params.targetRelativePath;
-    }
-
-    const downloadId = await chrome.downloads.download(options);
-    if (intentId) {
-      await bindDownloadIdToIntent(intentId, downloadId);
-    }
-    return downloadId;
-  } catch (err) {
-    if (intentId) {
-      await removePendingIntent(intentId);
-    }
-    throw err;
-  }
-}
-
 async function handleMessage(message: ExtensionMessage): Promise<MessageResponse> {
   switch (message.type) {
     case 'LIST_SCANNABLE_TABS': {
@@ -250,7 +202,7 @@ async function handleMessage(message: ExtensionMessage): Promise<MessageResponse
 
     case 'DOWNLOAD_SINGLE': {
       const { url, filename, conflictAction = 'uniquify', saveAs = false } = message.payload;
-      const downloadId = await initiateTrackedSingleDownload({
+      const downloadId = await startTrackedDownload({
         url,
         targetRelativePath: filename,
         conflictAction,

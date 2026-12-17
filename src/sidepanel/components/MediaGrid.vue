@@ -97,34 +97,16 @@ function handleCardClick(item: MediaItem, event: MouseEvent): void {
   mediaStore.toggleMediaSelection(item.id, event.shiftKey);
 }
 
-function getStreamKind(item: MediaItem): 'hls' | 'dash' | null {
-  if (item.streamType === 'dash' || item.ext.toLowerCase() === 'mpd') return 'dash';
-  if (item.streamType === 'hls' || item.ext.toLowerCase() === 'm3u8') return 'hls';
-  return null;
-}
-
 function isStreamItem(item: MediaItem): boolean {
-  return getStreamKind(item) !== null;
-}
-
-function resolvedStreamExt(item: MediaItem): 'mp4' | 'webm' {
-  if (getStreamKind(item) !== 'dash') return 'mp4';
-  const probed = mediaStore.hlsProbeMap[item.id]?.result;
-  if (!probed) return 'mp4';
-  const chosen = mediaStore.selectedHlsVariant[item.id];
-  if (chosen) {
-    const matched = probed.variants.find((v) => v.uri === chosen);
-    if (matched?.container) return matched.container;
-  }
-  return probed.outputContainer ?? 'mp4';
+  return mediaStore.getStreamType(item) !== null;
 }
 
 function streamBadgeLabel(item: MediaItem): string {
-  const kind = getStreamKind(item);
+  const kind = mediaStore.getStreamType(item);
   if (kind === 'dash') {
     const probed = mediaStore.hlsProbeMap[item.id]?.result;
     if (probed) {
-      return resolvedStreamExt(item) === 'webm' ? 'DASH→WEBM' : 'DASH→MP4';
+      return mediaStore.getStreamOutputContainer(item) === 'webm' ? 'DASH→WEBM' : 'DASH→MP4';
     }
     return 'DASH';
   }
@@ -141,7 +123,7 @@ function streamBadgeLabel(item: MediaItem): string {
 }
 
 function streamProtocolName(item: MediaItem): string {
-  return getStreamKind(item) === 'dash' ? 'DASH' : 'HLS';
+  return mediaStore.getStreamType(item) === 'dash' ? 'DASH' : 'HLS';
 }
 
 function formatDuration(sec?: number): string {
@@ -539,7 +521,7 @@ function selectVariantAndDownload(item: MediaItem, variantUri?: string): void {
               <span>{{ streamProtocolName(qualityDialogItem) }} 畫質與串流資訊</span>
             </h3>
             <p class="text-[10px] font-mono text-ink-muted truncate mt-0.5" :title="qualityDialogItem.url">
-              {{ qualityDialogItem.originalFilename }}.{{ resolvedStreamExt(qualityDialogItem) }}
+              {{ qualityDialogItem.originalFilename }}.{{ mediaStore.getStreamOutputContainer(qualityDialogItem) }}
             </p>
           </div>
           <button
@@ -560,7 +542,7 @@ function selectVariantAndDownload(item: MediaItem, variantUri?: string): void {
           <span class="i-lucide-loader-2 animate-spin text-xl text-ok" />
           <span class="text-xs">
             {{
-              getStreamKind(qualityDialogItem) === 'dash'
+              mediaStore.getStreamType(qualityDialogItem) === 'dash'
                 ? '正在解析 MPD 串流清單…'
                 : '正在解析 M3U8 播放清單…'
             }}

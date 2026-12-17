@@ -166,6 +166,35 @@ function parseTrackEntry(data: Uint8Array, entry: EbmlElement): WebmTrackInfo | 
 /**
  * Parses a WebM initialization segment (EBML + Segment + Info + Tracks).
  */
+function parseInfoElement(
+  data: Uint8Array,
+  infoEl: EbmlElement
+): { timestampScale?: number; durationTicks?: number } {
+  let timestampScale: number | undefined;
+  let durationTicks: number | undefined;
+  for (const ic of iterateEbmlElements(data, infoEl.dataStart, infoEl.end)) {
+    if (ic.id === EBML_ID.TimestampScale) {
+      const scale = readEbmlUint(data, ic.dataStart, ic.end);
+      if (scale > 0) timestampScale = scale;
+    } else if (ic.id === EBML_ID.Duration) {
+      const dur = readEbmlFloat(data, ic.dataStart, ic.end);
+      if (Number.isFinite(dur) && dur > 0) durationTicks = dur;
+    }
+  }
+  return { timestampScale, durationTicks };
+}
+
+function parseTracksElement(data: Uint8Array, tracksEl: EbmlElement): WebmTrackInfo[] {
+  const tracks: WebmTrackInfo[] = [];
+  for (const tc of iterateEbmlElements(data, tracksEl.dataStart, tracksEl.end)) {
+    if (tc.id === EBML_ID.TrackEntry) {
+      const parsed = parseTrackEntry(data, tc);
+      if (parsed) tracks.push(parsed);
+    }
+  }
+  return tracks;
+}
+
 export function parseWebmInit(data: Uint8Array): WebmInitInfo {
   const topElements = iterateEbmlElements(data, 0, data.byteLength, TOP_LEVEL_SEGMENT_CHILDREN);
 
@@ -178,22 +207,11 @@ export function parseWebmInit(data: Uint8Array): WebmInitInfo {
   const inspectSegmentChildren = (segChildren: EbmlElement[]): void => {
     for (const el of segChildren) {
       if (el.id === EBML_ID.Info) {
-        for (const ic of iterateEbmlElements(data, el.dataStart, el.end)) {
-          if (ic.id === EBML_ID.TimestampScale) {
-            const scale = readEbmlUint(data, ic.dataStart, ic.end);
-            if (scale > 0) timestampScale = scale;
-          } else if (ic.id === EBML_ID.Duration) {
-            const dur = readEbmlFloat(data, ic.dataStart, ic.end);
-            if (Number.isFinite(dur) && dur > 0) durationTicks = dur;
-          }
-        }
+        const info = parseInfoElement(data, el);
+        if (info.timestampScale !== undefined) timestampScale = info.timestampScale;
+        if (info.durationTicks !== undefined) durationTicks = info.durationTicks;
       } else if (el.id === EBML_ID.Tracks) {
-        for (const tc of iterateEbmlElements(data, el.dataStart, el.end)) {
-          if (tc.id === EBML_ID.TrackEntry) {
-            const parsed = parseTrackEntry(data, tc);
-            if (parsed) tracks.push(parsed);
-          }
-        }
+        tracks.push(...parseTracksElement(data, el));
       }
     }
   };
@@ -383,22 +401,13 @@ export class WebmDemuxer {
           );
           processElements(segChildren);
         } else if (el.id === EBML_ID.Info) {
-          for (const ic of iterateEbmlElements(data, el.dataStart, el.end)) {
-            if (ic.id === EBML_ID.TimestampScale) {
-              const scale = readEbmlUint(data, ic.dataStart, ic.end);
-              if (scale > 0) this.timestampScale = scale;
-            }
-          }
+          const info = parseInfoElement(data, el);
+          if (info.timestampScale !== undefined) this.timestampScale = info.timestampScale;
         } else if (el.id === EBML_ID.Tracks) {
-          for (const tc of iterateEbmlElements(data, el.dataStart, el.end)) {
-            if (tc.id === EBML_ID.TrackEntry) {
-              const parsed = parseTrackEntry(data, tc);
-              if (parsed) {
-                this.tracks.set(parsed.trackNumber, parsed);
-                if (!this.blocksByTrack.has(parsed.trackNumber)) {
-                  this.blocksByTrack.set(parsed.trackNumber, []);
-                }
-              }
+          for (const parsed of parseTracksElement(data, el)) {
+            this.tracks.set(parsed.trackNumber, parsed);
+            if (!this.blocksByTrack.has(parsed.trackNumber)) {
+              this.blocksByTrack.set(parsed.trackNumber, []);
             }
           }
         } else if (el.id === EBML_ID.Cluster) {

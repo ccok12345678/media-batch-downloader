@@ -30,7 +30,27 @@ const WINDOWS_RESERVED_NAMES = new Set([
   'LPT9',
 ]);
 
-export interface RenamePreviewEntry {
+export const PATH_TOKENS = ['{date}', '{domain}', '{tabTitle}', '{type}'] as const;
+export const NAME_TOKENS = [
+  '{name}',
+  '{index:03d}',
+  '{tabTitle}',
+  '{domain}',
+  '{date}',
+  '{width}x{height}',
+] as const;
+
+export function appendSubdirTokenValue(current: string, token: string): string {
+  const trimmed = current.trim();
+  if (!trimmed) return token;
+  return trimmed.endsWith('/') ? `${trimmed}${token}` : `${trimmed}/${token}`;
+}
+
+export function appendTemplateTokenValue(current: string, token: string): string {
+  return current ? `${current}_${token}` : token;
+}
+
+interface RenamePreviewEntry {
   mediaId: string;
   originalDisplay: string;
   targetFilename: string;
@@ -41,7 +61,7 @@ export interface RenamePreviewEntry {
   isManualOverride: boolean;
 }
 
-export interface BatchRenameResult {
+interface BatchRenameResult {
   entries: RenamePreviewEntry[];
   regexError?: string;
 }

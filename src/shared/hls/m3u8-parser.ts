@@ -154,10 +154,12 @@ function isDrmKey(method: string, keyFormat?: string): boolean {
   return false;
 }
 
-function formatVariantLabel(
+export function formatVariantLabel(
   width: number | undefined,
   height: number | undefined,
-  bandwidth: number
+  bandwidth: number,
+  codecs?: string,
+  container?: 'mp4' | 'webm'
 ): string {
   const parts: string[] = [];
   if (height && height > 0) {
@@ -166,12 +168,15 @@ function formatVariantLabel(
     parts.push(`${width}w`);
   }
   if (bandwidth > 0) {
-    if (bandwidth >= 1_000_000) {
-      parts.push(`${(bandwidth / 1_000_000).toFixed(1)} Mbps`);
-    } else {
-      parts.push(`${Math.round(bandwidth / 1000)} kbps`);
-    }
+    parts.push(
+      bandwidth >= 1_000_000
+        ? `${(bandwidth / 1_000_000).toFixed(1)} Mbps`
+        : `${Math.round(bandwidth / 1000)} kbps`
+    );
   }
+  const codec = codecs?.split(',')[0]?.split('.')[0]?.trim();
+  if (codec) parts.push(codec);
+  if (container === 'webm') parts.push('WebM');
   return parts.join(' · ') || '預設畫質';
 }
 

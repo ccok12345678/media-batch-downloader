@@ -8,7 +8,12 @@
  * segment URLs and byte ranges.
  */
 
-import type { HlsByteRange, HlsMapInfo } from '../hls/m3u8-parser';
+import {
+  formatVariantLabel,
+  resolvePlaylistUrl as resolveUrl,
+  type HlsByteRange,
+  type HlsMapInfo,
+} from '../hls/m3u8-parser';
 
 // ---------------------------------------------------------------------------
 // Minimal XML tree parser
@@ -197,14 +202,6 @@ function parseFrameRate(raw?: string): number | undefined {
   return Math.round((n / d) * 1000) / 1000;
 }
 
-function resolveUrl(ref: string, base: string): string {
-  try {
-    return new URL(ref.trim(), base).href;
-  } catch {
-    return ref.trim();
-  }
-}
-
 function resolveBaseUrl(node: XmlNode | undefined, parentBase: string): string {
   const baseNode = child(node, 'BaseURL');
   const text = baseNode?.text.trim();
@@ -254,29 +251,6 @@ export function fillSegmentTemplate(
 }
 
 export type DashContainerFormat = 'mp4' | 'webm';
-
-export function formatDashVariantLabel(
-  width: number | undefined,
-  height: number | undefined,
-  bandwidth: number,
-  codecs?: string,
-  container?: DashContainerFormat
-): string {
-  const parts: string[] = [];
-  if (height && height > 0) parts.push(`${height}p`);
-  else if (width && width > 0) parts.push(`${width}w`);
-  if (bandwidth > 0) {
-    parts.push(
-      bandwidth >= 1_000_000
-        ? `${(bandwidth / 1_000_000).toFixed(1)} Mbps`
-        : `${Math.round(bandwidth / 1000)} kbps`
-    );
-  }
-  const codec = codecs?.split(',')[0]?.split('.')[0]?.trim();
-  if (codec) parts.push(codec);
-  if (container === 'webm') parts.push('WebM');
-  return parts.join(' · ') || '預設畫質';
-}
 
 // ---------------------------------------------------------------------------
 // MPD model
@@ -519,7 +493,7 @@ function hasContentProtection(...nodes: Array<XmlNode | undefined>): boolean {
   return nodes.some((n) => childrenOf(n, 'ContentProtection').length > 0);
 }
 
-function sortVideoReps(reps: DashRepresentation[]): DashRepresentation[] {
+export function sortVideoReps(reps: DashRepresentation[]): DashRepresentation[] {
   return [...reps].sort((a, b) => {
     const areaA = (a.width ?? 0) * (a.height ?? 0);
     const areaB = (b.width ?? 0) * (b.height ?? 0);
@@ -625,8 +599,8 @@ export function parseMpd(text: string, manifestUrl: string): ParsedMpd {
           lang: asNode.attrs.lang,
           label:
             kind === 'video'
-              ? formatDashVariantLabel(width, height, bandwidth, codecs, container)
-              : formatDashVariantLabel(undefined, undefined, bandwidth, codecs, container),
+              ? formatVariantLabel(width, height, bandwidth, codecs, container)
+              : formatVariantLabel(undefined, undefined, bandwidth, codecs, container),
           hasDrm: asDrm || hasContentProtection(rNode),
           addressing,
         });
