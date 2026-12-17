@@ -98,7 +98,7 @@ function handleCardClick(item: MediaItem, event: MouseEvent): void {
 }
 
 function isStreamItem(item: MediaItem): boolean {
-  return mediaStore.getStreamType(item) !== null;
+  return Boolean(mediaStore.getStreamType(item));
 }
 
 function streamBadgeLabel(item: MediaItem): string {
