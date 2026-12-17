@@ -1,6 +1,6 @@
 import type { MediaType } from './types';
 
-export const IMAGE_EXTENSIONS = new Set([
+const IMAGE_EXTENSIONS = new Set([
   'jpg',
   'jpeg',
   'png',
@@ -16,7 +16,7 @@ export const IMAGE_EXTENSIONS = new Set([
   'heic',
 ]);
 
-export const VIDEO_EXTENSIONS = new Set([
+const VIDEO_EXTENSIONS = new Set([
   'mp4',
   'webm',
   'mov',
@@ -29,10 +29,9 @@ export const VIDEO_EXTENSIONS = new Set([
   'wmv',
 ]);
 
-export const HLS_EXTENSIONS = new Set(['m3u8']);
-export const DASH_EXTENSIONS = new Set(['mpd']);
-export const STREAM_EXTENSIONS = new Set(['m3u8', 'mpd']);
-export const RESTRICTED_STREAM_EXTENSIONS = new Set<string>();
+const HLS_EXTENSIONS = new Set(['m3u8']);
+const DASH_EXTENSIONS = new Set(['mpd']);
+const STREAM_EXTENSIONS = new Set(['m3u8', 'mpd']);
 
 const MIME_TO_EXT: Record<string, string> = {
   'image/jpeg': 'jpg',
@@ -254,7 +253,7 @@ export function isDashUrl(url: string, mimeType?: string): boolean {
   return /\.mpd(?:[?#]|$)/i.test(url);
 }
 
-export type StreamManifestType = 'hls' | 'dash';
+type StreamManifestType = 'hls' | 'dash';
 
 /** Returns the adaptive streaming manifest type (HLS / DASH) of a URL, if any. */
 export function detectStreamType(url: string, mimeType?: string): StreamManifestType | undefined {
@@ -263,7 +262,7 @@ export function detectStreamType(url: string, mimeType?: string): StreamManifest
   return undefined;
 }
 
-export function detectMediaRestriction(url: string, ext?: string): {
+export function detectMediaRestriction(url: string): {
   restricted: boolean;
   reason?: string;
 } {
@@ -271,13 +270,6 @@ export function detectMediaRestriction(url: string, ext?: string): {
     return {
       restricted: true,
       reason: 'Blob 媒體，無法直接下載（若為 HLS / DASH 串流請播放影片以偵測 .m3u8 / .mpd）',
-    };
-  }
-  const normalizedExt = (ext || extractFilenameAndExt(url).ext).toLowerCase();
-  if (RESTRICTED_STREAM_EXTENSIONS.has(normalizedExt)) {
-    return {
-      restricted: true,
-      reason: `串流清單 (.${normalizedExt})，暫不支援直接下載`,
     };
   }
   return { restricted: false };

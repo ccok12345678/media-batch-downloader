@@ -9,9 +9,7 @@ import {
   type ParsedMediaPlaylist,
 } from './m3u8-parser';
 import {
-  muxToMp4,
   StreamingMp4Muxer,
-  type MuxMp4Output,
   type SeekableByteSink,
 } from './mp4-muxer';
 import { isAdtsBuffer, isMpegTsBuffer, TsDemuxer } from './ts-demuxer';
@@ -49,7 +47,7 @@ export interface HlsProbeResult {
   outputContainer?: 'mp4' | 'webm';
 }
 
-export interface HlsDownloadOptions {
+interface HlsDownloadOptions {
   playlistUrl: string;
   /** Optional specific variant URI chosen by user from Master Playlist */
   variantUri?: string;
@@ -73,15 +71,6 @@ export interface HlsDownloadOptions {
   /** Custom fetch implementation (defaults to global fetch with credentials: include) */
   fetcher?: HlsFetchFn;
   onProgress?: (progress: HlsProgressEvent) => void;
-}
-
-export interface HlsDownloadResult {
-  mp4: MuxMp4Output;
-  selectedVariant?: HlsVariant;
-  segmentCount: number;
-  skippedSegments?: number;
-  isEncrypted: boolean;
-  hasSeparateAudio: boolean;
 }
 
 export interface HlsStreamDownloadOptions extends HlsDownloadOptions {
@@ -152,13 +141,11 @@ async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 class NonRetryableHttpError extends Error {
   readonly status: number;
-  readonly url: string;
 
-  constructor(message: string, status: number, url: string) {
+  constructor(message: string, status: number) {
     super(message);
     this.name = 'NonRetryableHttpError';
     this.status = status;
-    this.url = url;
   }
 }
 
@@ -200,7 +187,7 @@ async function fetchWithRetry(
         const statusLabel = `HTTP ${resp.status}${resp.statusText ? ` ${resp.statusText}` : ''}`;
         const message = `${prefix}${statusLabel} (${formatErrorUrl(failedUrl)})`;
         if (resp.status >= 400 && resp.status < 500 && resp.status !== 429 && resp.status !== 408) {
-          throw new NonRetryableHttpError(message, resp.status, failedUrl);
+          throw new NonRetryableHttpError(message, resp.status);
         }
         throw new Error(message);
       }
@@ -232,17 +219,6 @@ export async function fetchTextPlaylistWithUrl(
   const finalUrl = resp.url && /^https?:\/\//i.test(resp.url) ? resp.url : url;
   const text = await resp.text();
   return { text, finalUrl };
-}
-
-export async function fetchTextPlaylist(
-  url: string,
-  fetcher: HlsFetchFn,
-  signal?: AbortSignal,
-  maxRetries = DEFAULT_MAX_RETRIES,
-  context?: string
-): Promise<string> {
-  const { text } = await fetchTextPlaylistWithUrl(url, fetcher, signal, maxRetries, context);
-  return text;
 }
 
 export async function fetchBinary(
@@ -388,15 +364,13 @@ class TrackStreamDemuxer {
 
   constructor(
     private readonly initMapCache: Map<string, Uint8Array>,
-    private readonly forceFmp4: boolean,
-    private readonly zeroCopyFmp4: boolean
+    private readonly forceFmp4: boolean
   ) {}
 
   demuxSegment(
     seg: HlsSegment,
     segIndex: number,
-    raw: Uint8Array,
-    drain: boolean
+    raw: Uint8Array
   ): DemuxResult | null {
     if (raw.byteLength === 0) return null;
     this.hasAnyNonEmptySegment = true;
@@ -404,7 +378,7 @@ class TrackStreamDemuxer {
     if (this.format === 'unknown') {
       if (this.forceFmp4 || isFmp4Buffer(raw)) {
         this.format = 'fmp4';
-        this.fmp4Demuxer = new Fmp4Demuxer({ zeroCopySubarray: this.zeroCopyFmp4 });
+        this.fmp4Demuxer = new Fmp4Demuxer({ zeroCopySubarray: true });
       } else if (isMpegTsBuffer(raw) || isAdtsBuffer(raw)) {
         this.format = 'ts';
         this.tsDemuxer = new TsDemuxer();
@@ -428,15 +402,15 @@ class TrackStreamDemuxer {
         }
       }
       this.fmp4Demuxer.appendMediaSegment(raw);
-      return drain ? this.fmp4Demuxer.drain() : null;
+      return this.fmp4Demuxer.drain();
     }
 
     if (this.format === 'ts' && this.tsDemuxer) {
       if (seg.discontinuity && segIndex > 0) {
         this.tsDemuxer.markDiscontinuity();
       }
-      this.tsDemuxer.appendSegment(raw, seg.duration);
-      return drain ? this.tsDemuxer.drain() : null;
+      this.tsDemuxer.appendSegment(raw);
+      return this.tsDemuxer.drain();
     }
 
     return null;
@@ -449,15 +423,6 @@ class TrackStreamDemuxer {
 
   hasReceivedData(): boolean {
     return this.hasAnyNonEmptySegment;
-  }
-
-  finish(): DemuxResult {
-    if (!this.hasAnyNonEmptySegment) {
-      throw new Error('下載的所有分片皆為空資料');
-    }
-    if (this.fmp4Demuxer) return this.fmp4Demuxer.finish();
-    if (this.tsDemuxer) return this.tsDemuxer.finish();
-    throw new Error('不支援的 HLS 分片封裝格式（預期 MPEG-TS、fMP4 或 ADTS AAC）');
   }
 }
 
@@ -1262,11 +1227,10 @@ export async function muxResolvedPlaylistsToSink(
 
   const videoDemuxer = new TrackStreamDemuxer(
     videoMaps.initMapCache,
-    videoMaps.hasExplicitMaps,
-    true
+    videoMaps.hasExplicitMaps
   );
   const audioDemuxer = audioMaps
-    ? new TrackStreamDemuxer(audioMaps.initMapCache, audioMaps.hasExplicitMaps, true)
+    ? new TrackStreamDemuxer(audioMaps.initMapCache, audioMaps.hasExplicitMaps)
     : null;
 
   const muxer = new StreamingMp4Muxer(options.sink);
@@ -1301,7 +1265,7 @@ export async function muxResolvedPlaylistsToSink(
         return;
       }
       if (job.kind === 'video') {
-        const drained = videoDemuxer.demuxSegment(job.seg, job.segIndex, raw, true);
+        const drained = videoDemuxer.demuxSegment(job.seg, job.segIndex, raw);
         if (!drained) return;
         if (drained.video) {
           await muxer.appendVideoTrack(drained.video);
@@ -1310,7 +1274,7 @@ export async function muxResolvedPlaylistsToSink(
           await muxer.appendAudioTrack(drained.audio);
         }
       } else if (audioDemuxer) {
-        const drained = audioDemuxer.demuxSegment(job.seg, job.segIndex, raw, true);
+        const drained = audioDemuxer.demuxSegment(job.seg, job.segIndex, raw);
         if (drained?.audio) {
           hasSeparateAudio = true;
           await muxer.appendAudioTrack(drained.audio);
@@ -1346,187 +1310,5 @@ export async function muxResolvedPlaylistsToSink(
     isEncrypted: videoPlaylist.isEncrypted || Boolean(audioPlaylist?.isEncrypted),
     hasSeparateAudio,
     outputContainer: 'mp4',
-  };
-}
-
-async function downloadAndDemuxMediaPlaylist(params: {
-  playlist: ParsedMediaPlaylist;
-  fetcher: HlsFetchFn;
-  concurrency: number;
-  maxRetries: number;
-  maxReorderBufferBytes: number;
-  signal?: AbortSignal;
-  waitIfPaused?: () => Promise<void>;
-  keyCache: AesKeyCache;
-  onSegmentProgress: (bytesDelta: number) => void;
-}): Promise<DemuxResult> {
-  const {
-    playlist,
-    fetcher,
-    concurrency,
-    maxRetries,
-    maxReorderBufferBytes,
-    signal,
-    waitIfPaused,
-    keyCache,
-    onSegmentProgress,
-  } = params;
-
-  if (playlist.hasDrm) {
-    throw new Error(playlist.drmReason || '偵測到受 DRM 保護的加密串流，無法下載');
-  }
-  if (playlist.segments.length === 0) {
-    throw new Error('HLS 播放清單中沒有可下載的媒體分片');
-  }
-
-  const { initMapCache, hasExplicitMaps } = await prefetchInitMaps({
-    playlist,
-    fetcher,
-    maxRetries,
-    signal,
-    waitIfPaused,
-  });
-
-  const demuxer = new TrackStreamDemuxer(initMapCache, hasExplicitMaps, false);
-  const jobs = playlist.segments.map((seg, segIndex) => ({ seg, segIndex }));
-
-  await streamSegmentsInOrder({
-    jobs,
-    concurrency,
-    maxReorderBufferBytes,
-    signal,
-    waitIfPaused,
-    fetchJob: (job, segSignal) =>
-      fetchAndDecryptSegment({
-        seg: job.seg,
-        fetcher,
-        maxRetries,
-        signal: segSignal,
-        keyCache,
-      }),
-    onJobDownloaded: onSegmentProgress,
-    onJobReadyInOrder: async (job, raw) => {
-      if (raw === null) {
-        demuxer.markDiscontinuity();
-        return;
-      }
-      demuxer.demuxSegment(job.seg, job.segIndex, raw, false);
-    },
-  });
-
-  return demuxer.finish();
-}
-
-/**
- * In-memory fast-start progressive MP4 downloader & muxer (kept for compatibility
- * and small-stream unit tests; demuxes segments incrementally as they arrive so
- * raw segment buffers are released immediately instead of doubling peak RAM).
- */
-export async function downloadAndMuxHls(options: HlsDownloadOptions): Promise<HlsDownloadResult> {
-  const fetcher = options.fetcher ?? defaultFetcher;
-  const concurrency = Math.max(1, Math.min(12, options.concurrency ?? DEFAULT_SEGMENT_CONCURRENCY));
-  const maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
-  const maxReorderBufferBytes = Math.max(
-    4 * 1024 * 1024,
-    options.maxReorderBufferBytes ?? DEFAULT_MAX_REORDER_BUFFER_BYTES
-  );
-
-  const emitProgress = (p: HlsProgressEvent): void => {
-    options.onProgress?.(p);
-  };
-
-  emitProgress({
-    phase: 'probing',
-    completedSegments: 0,
-    totalSegments: 0,
-    bytesReceived: 0,
-    speedBps: 0,
-    percent: 0,
-    detail: '正在解析 HLS 播放清單…',
-  });
-
-  const { videoPlaylist, audioPlaylist, selectedVariant } = await resolveHlsPlaylists(
-    options,
-    fetcher,
-    maxRetries
-  );
-
-  const totalSegments = videoPlaylist.segments.length + (audioPlaylist?.segments.length ?? 0);
-  const { reportSegmentDone, getBytesReceived } = createProgressReporter(totalSegments, emitProgress);
-
-  emitProgress({
-    phase: 'downloading',
-    completedSegments: 0,
-    totalSegments,
-    bytesReceived: 0,
-    speedBps: 0,
-    percent: 2,
-    detail: `準備下載 ${totalSegments} 個分片…`,
-  });
-
-  const keyCache = new AesKeyCache();
-
-  const primaryDemux = await downloadAndDemuxMediaPlaylist({
-    playlist: videoPlaylist,
-    fetcher,
-    concurrency,
-    maxRetries,
-    maxReorderBufferBytes,
-    signal: options.signal,
-    waitIfPaused: options.waitIfPaused,
-    keyCache,
-    onSegmentProgress: reportSegmentDone,
-  });
-
-  let separateAudioTrack = primaryDemux.audio;
-  let hasSeparateAudio = false;
-  if (audioPlaylist) {
-    const audioDemux = await downloadAndDemuxMediaPlaylist({
-      playlist: audioPlaylist,
-      fetcher,
-      concurrency,
-      maxRetries,
-      maxReorderBufferBytes,
-      signal: options.signal,
-      waitIfPaused: options.waitIfPaused,
-      keyCache,
-      onSegmentProgress: reportSegmentDone,
-    });
-    if (audioDemux.audio) {
-      separateAudioTrack = audioDemux.audio;
-      hasSeparateAudio = true;
-    }
-  }
-
-  if (primaryDemux.video && selectedVariant) {
-    if (!primaryDemux.video.width && selectedVariant.width) {
-      primaryDemux.video.width = selectedVariant.width;
-    }
-    if (!primaryDemux.video.height && selectedVariant.height) {
-      primaryDemux.video.height = selectedVariant.height;
-    }
-  }
-
-  emitProgress({
-    phase: 'muxing',
-    completedSegments: totalSegments,
-    totalSegments,
-    bytesReceived: getBytesReceived(),
-    speedBps: 0,
-    percent: 95,
-    detail: '正在前端合併封裝為 MP4…',
-  });
-
-  const mp4 = muxToMp4({
-    video: primaryDemux.video,
-    audio: separateAudioTrack,
-  });
-
-  return {
-    mp4,
-    selectedVariant,
-    segmentCount: totalSegments,
-    isEncrypted: videoPlaylist.isEncrypted || Boolean(audioPlaylist?.isEncrypted),
-    hasSeparateAudio,
   };
 }

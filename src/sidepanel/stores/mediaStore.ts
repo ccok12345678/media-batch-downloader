@@ -55,9 +55,7 @@ import {
 import { sendRuntimeMessage } from '../utils/runtime';
 import { useDownloadStore } from './downloadStore';
 
-export { sendRuntimeMessage };
-
-export interface HlsProbeState {
+interface HlsProbeState {
   loading: boolean;
   error?: string;
   result?: HlsProbeResult;
@@ -76,13 +74,10 @@ export const useMediaStore = defineStore('media', () => {
   const skippedTabs = ref<SkippedTabInfo[]>([]);
   const isScanning = ref(false);
   const scanError = ref<string | null>(null);
-  const lastScannedAt = ref<number | null>(null);
   const scanProgress = ref<{
-    active: boolean;
     completed: number;
     total: number;
-    cachedHits: number;
-  }>({ active: false, completed: 0, total: 0, cachedHits: 0 });
+  }>({ completed: 0, total: 0 });
   const includeBackgroundImages = ref(DEFAULT_USER_SETTINGS.scanPreferences.includeBackgroundImages);
   const includeIframes = ref(DEFAULT_USER_SETTINGS.scanPreferences.includeIframes);
   let activeScanPort: chrome.runtime.Port | null = null;
@@ -330,12 +325,6 @@ export const useMediaStore = defineStore('media', () => {
     showToast('ok', `已儲存篩選預設集「${trimmed}」`);
   }
 
-  async function deleteFilterPreset(presetId: string): Promise<void> {
-    const next = filterPresets.value.filter((p) => p.id !== presetId);
-    filterPresets.value = next;
-    await saveFilterPresets(next);
-  }
-
   async function chooseLocalDirectory(): Promise<void> {
     try {
       const handle = await pickLocalDirectory();
@@ -379,7 +368,6 @@ export const useMediaStore = defineStore('media', () => {
       rawItems.value = cached.items;
       scannedTabIds.value = cached.scannedTabIds;
       skippedTabs.value = cached.skippedTabs;
-      lastScannedAt.value = cached.scannedAt;
     }
   }
 
@@ -457,7 +445,6 @@ export const useMediaStore = defineStore('media', () => {
     rawItems.value = result.items;
     scannedTabIds.value = result.scannedTabIds;
     skippedTabs.value = result.skippedTabs;
-    lastScannedAt.value = result.scannedAt;
 
     filter.value.tabIds = filter.value.tabIds.filter((id) => result.scannedTabIds.includes(id));
 
@@ -522,10 +509,8 @@ export const useMediaStore = defineStore('media', () => {
             }
             skippedTabs.value = [...preservedSkipped, ...event.skippedTabs];
             scanProgress.value = {
-              active: true,
               completed: 0,
               total: event.totalTabs,
-              cachedHits: 0,
             };
             break;
           }
@@ -536,10 +521,8 @@ export const useMediaStore = defineStore('media', () => {
             rawItems.value = Array.from(streamMap.values());
             scannedTabIds.value = Array.from(streamedTabIds);
             scanProgress.value = {
-              active: true,
               completed: event.completedTabs,
               total: event.totalTabs,
-              cachedHits: scanProgress.value.cachedHits + (event.fromCache ? 1 : 0),
             };
             break;
           }
@@ -547,7 +530,6 @@ export const useMediaStore = defineStore('media', () => {
           case 'SCAN_TAB_SKIPPED': {
             skippedTabs.value = [...skippedTabs.value, event.skipped];
             scanProgress.value = {
-              ...scanProgress.value,
               completed: event.completedTabs,
               total: event.totalTabs,
             };
@@ -557,10 +539,8 @@ export const useMediaStore = defineStore('media', () => {
           case 'SCAN_COMPLETE': {
             settled = true;
             scanProgress.value = {
-              active: false,
               completed: scanProgress.value.total,
               total: scanProgress.value.total,
-              cachedHits: event.cachedHits,
             };
             cleanup();
             if (mergeWithExisting) {
@@ -609,7 +589,7 @@ export const useMediaStore = defineStore('media', () => {
   ): Promise<void> {
     isScanning.value = true;
     scanError.value = null;
-    scanProgress.value = { active: true, completed: 0, total: 0, cachedHits: 0 };
+    scanProgress.value = { completed: 0, total: 0 };
     const mergeWithExisting = Boolean(opts?.mergeWithExisting);
     if (opts?.forceRefresh) {
       for (const item of hlsItems.value) {
@@ -643,37 +623,13 @@ export const useMediaStore = defineStore('media', () => {
         forceRefresh: Boolean(opts?.forceRefresh),
       };
 
-      let result: ScanTabsResult;
-      if (typeof chrome.runtime?.connect === 'function') {
-        result = await runStreamingScan(payload, mergeWithExisting);
-      } else {
-        const raw = await sendRuntimeMessage<ScanTabsResult>({
-          type: 'SCAN_TABS',
-          payload,
-        });
-        if (mergeWithExisting) {
-          const mergedMap = new Map<string, MediaItem>();
-          mergeIntoMediaMap(mergedMap, rawItems.value);
-          mergeIntoMediaMap(mergedMap, raw.items);
-          const mergedIds = Array.from(new Set([...scannedTabIds.value, ...raw.scannedTabIds]));
-          const preservedSkipped = skippedTabs.value.filter((s) => s.retryable === false);
-          result = {
-            items: Array.from(mergedMap.values()),
-            scannedTabIds: mergedIds,
-            skippedTabs: [...preservedSkipped, ...raw.skippedTabs],
-            scannedAt: raw.scannedAt,
-          };
-        } else {
-          result = raw;
-        }
-      }
+      const result = await runStreamingScan(payload, mergeWithExisting);
 
       finalizeScanResult(result);
     } catch (err) {
       scanError.value = err instanceof Error ? err.message : String(err);
     } finally {
       isScanning.value = false;
-      scanProgress.value = { ...scanProgress.value, active: false };
     }
   }
 
@@ -1007,7 +963,6 @@ export const useMediaStore = defineStore('media', () => {
           filename: targetPath,
           conflictAction: locationConfig.value.conflictAction,
           saveAs,
-          sourceTabId: item.sourceTabIds[0],
         },
       });
       if (locationConfig.value.subdir.trim()) {
@@ -1194,14 +1149,12 @@ export const useMediaStore = defineStore('media', () => {
     skippedTabs,
     isScanning,
     scanError,
-    lastScannedAt,
     scanProgress,
     includeBackgroundImages,
     includeIframes,
     filter,
     viewMode,
     selectedMediaIds,
-    globalDefaultLocation,
     locationConfig,
     renameConfig,
     manualOverrides,
@@ -1209,7 +1162,6 @@ export const useMediaStore = defineStore('media', () => {
     filterPresets,
     downloadMode,
     localFsSupported,
-    localDirHandle,
     localDirName,
     localFsProgress,
     isStartingBatch,
@@ -1225,7 +1177,6 @@ export const useMediaStore = defineStore('media', () => {
     imageCount,
     videoCount,
     activeTab,
-    scannableTabs,
     retryableSkippedTabs,
     scannedTabLookup,
     selectedItems,
@@ -1233,10 +1184,8 @@ export const useMediaStore = defineStore('media', () => {
     renamePlan,
     isSubdirOverridden,
     hasActiveFilter,
-    showToast,
     initPreferences,
     saveCurrentAsPreset,
-    deleteFilterPreset,
     chooseLocalDirectory,
     clearLocalDirectory,
     resetLocationToGlobalDefault,

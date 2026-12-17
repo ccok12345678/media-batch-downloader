@@ -310,7 +310,6 @@ interface SegmentListInfo {
 }
 
 interface SegmentBaseInfo {
-  timescale: number;
   indexRange?: HlsByteRange;
   initialization?: { sourceURL?: string; range?: HlsByteRange };
 }
@@ -511,7 +510,6 @@ function mergeBase(nodes: Array<XmlNode | undefined>): SegmentBaseInfo | undefin
     if (init) initialization = init;
   }
   return {
-    timescale: parseIntAttr(attrs.timescale) || 1,
     indexRange: parseByteRange(attrs.indexRange),
     initialization,
   };
@@ -610,7 +608,7 @@ export function parseMpd(text: string, manifestUrl: string): ParsedMpd {
             child(pNode, 'SegmentBase'),
             child(asNode, 'SegmentBase'),
             child(rNode, 'SegmentBase'),
-          ]) ?? { timescale: 1 };
+          ]) ?? {};
           addressing = { type: 'base', baseUrl: repBase, base };
         }
 

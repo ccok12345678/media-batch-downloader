@@ -400,10 +400,6 @@ export class Fmp4Demuxer {
     return result;
   }
 
-  finish(): DemuxResult {
-    return this.buildDemuxResult();
-  }
-
   private buildDemuxResult(): DemuxResult {
     const result: DemuxResult = {};
 

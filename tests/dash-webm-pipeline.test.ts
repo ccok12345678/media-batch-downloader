@@ -308,7 +308,7 @@ describe('EBML primitives & WebM demuxer/Cues parser', () => {
     const c2 = buildCluster(0, buildSimpleBlock(1, 0, true, new Uint8Array([7, 8, 9])));
     demuxer.pushSegment(c2);
 
-    const result = demuxer.finish();
+    const result = demuxer.drain();
     expect(result.video?.blocks).toHaveLength(3);
     expect(result.video?.blocks[0]).toMatchObject({ timeMs: 0, isKeyframe: true });
     expect(result.video?.blocks[1]).toMatchObject({
@@ -492,7 +492,7 @@ describe('StreamingWebmMuxer & DASH WebM end-to-end pipeline', () => {
     // Re-demux entire output file to verify tracks, CodecPrivate, blocks, and DiscardPadding survived intact
     const verifyDemuxer = new WebmDemuxer();
     verifyDemuxer.pushSegment(outBytes);
-    const demuxed = verifyDemuxer.finish();
+    const demuxed = verifyDemuxer.drain();
     expect(demuxed.video?.info.codecId).toBe('V_VP9');
     expect(demuxed.video?.info.trackNumber).toBe(1);
     expect(demuxed.video?.blocks.map((b) => b.timeMs)).toEqual([0, 500, 1000, 1500]);
@@ -583,7 +583,7 @@ describe('StreamingWebmMuxer & DASH WebM end-to-end pipeline', () => {
 
     const verify = new WebmDemuxer();
     verify.pushSegment(sink.toUint8Array());
-    const demuxed = verify.finish();
+    const demuxed = verify.drain();
     expect(demuxed.video?.info.codecId).toBe('V_VP8');
     expect(demuxed.video?.blocks.map((b) => b.timeMs)).toEqual([0, 2000]);
   });
@@ -667,7 +667,7 @@ describe('StreamingWebmMuxer & DASH WebM end-to-end pipeline', () => {
     const demuxer = new WebmDemuxer();
     demuxer.parseInitSegment(aInit);
     demuxer.pushSegment(aSeg);
-    const demuxed = demuxer.finish();
+    const demuxed = demuxer.drain();
 
     const muxer = new StreamingWebmMuxer(sink, { expectVideo: false, expectAudio: true });
     await muxer.appendAudioTrack(demuxed.audio!);
@@ -677,7 +677,7 @@ describe('StreamingWebmMuxer & DASH WebM end-to-end pipeline', () => {
     const out = sink.toUint8Array();
     const verify = new WebmDemuxer();
     verify.pushSegment(out);
-    const check = verify.finish();
+    const check = verify.drain();
     expect(check.video).toBeUndefined();
     expect(check.audio?.info.trackNumber).toBe(1);
     expect(check.audio?.info.codecId).toBe('A_VORBIS');

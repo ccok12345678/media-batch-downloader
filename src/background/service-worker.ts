@@ -23,7 +23,6 @@ import {
   clearHlsRefererRule,
   detectStreamNetworkRequest,
   extractContentTypeHeader,
-  getCapturedHlsStreamsForTab,
   recordCapturedHlsStream,
   setHlsRefererRule,
 } from './hls-sniffer';
@@ -162,7 +161,6 @@ chrome.runtime.onConnect.addListener((port) => {
               completedTabs,
               totalTabs,
               tabId: tab.id as number,
-              tabTitle: tab.title || tab.url || `Tab #${tab.id}`,
               tabItems,
               fromCache,
             });
@@ -250,25 +248,6 @@ async function handleMessage(message: ExtensionMessage): Promise<MessageResponse
       return { ok: true, data: tabs };
     }
 
-    case 'SCAN_TABS': {
-      const result = await scanTabs({
-        tabIds: message.payload?.tabIds,
-        includeBackgroundImages: message.payload?.includeBackgroundImages,
-        includeSvg: message.payload?.includeSvg,
-        includeIframes: message.payload?.includeIframes,
-        forceRefresh: message.payload?.forceRefresh,
-      });
-      return {
-        ok: true,
-        data: {
-          items: result.items,
-          scannedTabIds: result.scannedTabIds,
-          skippedTabs: result.skippedTabs,
-          scannedAt: result.scannedAt,
-        },
-      };
-    }
-
     case 'DOWNLOAD_SINGLE': {
       const { url, filename, conflictAction = 'uniquify', saveAs = false } = message.payload;
       const downloadId = await initiateTrackedSingleDownload({
@@ -307,17 +286,6 @@ async function handleMessage(message: ExtensionMessage): Promise<MessageResponse
     case 'CLEAR_HLS_REFERER_RULE': {
       await clearHlsRefererRule(message.payload.ruleId);
       return { ok: true };
-    }
-
-    case 'GET_CAPTURED_HLS_STREAMS': {
-      const tabId = message.payload?.tabId;
-      if (typeof tabId === 'number') {
-        const streams = await getCapturedHlsStreamsForTab(tabId);
-        return { ok: true, data: streams };
-      }
-      const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
-      const streams = typeof active?.id === 'number' ? await getCapturedHlsStreamsForTab(active.id) : [];
-      return { ok: true, data: streams };
     }
 
     default:

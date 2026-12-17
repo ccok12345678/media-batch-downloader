@@ -11,7 +11,6 @@ export interface MediaItem {
   originalFilename: string;
   width?: number;
   height?: number;
-  fileSize?: number;
   sourceTabIds: number[];
   primaryTabTitle: string;
   primaryTabUrl: string;
@@ -44,7 +43,6 @@ export interface ExtractedRawMedia {
 
 export interface CapturedHlsStream {
   url: string;
-  tabId: number;
   streamType?: 'hls' | 'dash';
   initiator?: string;
   mimeType?: string;
@@ -85,8 +83,6 @@ export interface FilterConfig {
   filenameCaseSensitive: boolean;
   minWidth?: number;
   minHeight?: number;
-  minFileSize?: number;
-  maxFileSize?: number;
   hideRestricted?: boolean;
 }
 
@@ -186,23 +182,12 @@ export type ExtensionMessage =
       payload?: { allWindows?: boolean };
     }
   | {
-      type: 'SCAN_TABS';
-      payload: {
-        tabIds?: number[];
-        includeBackgroundImages?: boolean;
-        includeSvg?: boolean;
-        includeIframes?: boolean;
-        forceRefresh?: boolean;
-      };
-    }
-  | {
       type: 'DOWNLOAD_SINGLE';
       payload: {
         url: string;
         filename?: string;
         conflictAction?: ConflictAction;
         saveAs?: boolean;
-        sourceTabId?: number;
       };
     }
   | {
@@ -217,7 +202,6 @@ export type ExtensionMessage =
       payload: {
         action: 'pause' | 'resume' | 'cancel' | 'retry' | 'retry_via_tab' | 'clear_completed' | 'show';
         taskId?: string;
-        batchId?: string;
         all?: boolean;
       };
     }
@@ -236,12 +220,6 @@ export type ExtensionMessage =
       type: 'CLEAR_HLS_REFERER_RULE';
       payload: {
         ruleId: number;
-      };
-    }
-  | {
-      type: 'GET_CAPTURED_HLS_STREAMS';
-      payload?: {
-        tabId?: number;
       };
     };
 
@@ -276,7 +254,6 @@ export type ScanStreamEvent =
       completedTabs: number;
       totalTabs: number;
       tabId: number;
-      tabTitle: string;
       tabItems: MediaItem[];
       fromCache?: boolean;
     }

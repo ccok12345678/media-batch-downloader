@@ -98,7 +98,6 @@ export default defineConfig({
         DEFAULT: '#FF9061',
         solid: '#FF804B',
         hover: '#FF996B',
-        soft: 'rgba(255, 92, 40, 0.16)',
       },
       ok: '#34D399',
       info: '#38BDF8',

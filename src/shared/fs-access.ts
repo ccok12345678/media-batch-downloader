@@ -123,16 +123,10 @@ export async function ensureDirectoryPermission(
   return false;
 }
 
-export interface LocalStreamProgress {
-  bytesReceived: number;
-  totalBytes: number;
-}
-
 export async function streamUrlToLocalDirectory(
   rootHandle: FileSystemDirectoryHandle,
   relativePath: string,
-  url: string,
-  onProgress?: (progress: LocalStreamProgress) => void
+  url: string
 ): Promise<{ finalPath: string; bytesWritten: number }> {
   const response = await fetch(url, { credentials: 'include' });
   if (!response.ok) {
@@ -140,7 +134,6 @@ export async function streamUrlToLocalDirectory(
   }
 
   const contentType = response.headers.get('content-type') || undefined;
-  const totalBytes = Number(response.headers.get('content-length') || 0);
 
   const normalized = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
   const segments = normalized.split('/').filter(Boolean);
@@ -174,14 +167,12 @@ export async function streamUrlToLocalDirectory(
         if (value) {
           await writable.write(value);
           bytesWritten += value.byteLength;
-          onProgress?.({ bytesReceived: bytesWritten, totalBytes });
         }
       }
     } else {
       const buf = await response.arrayBuffer();
       await writable.write(buf);
       bytesWritten = buf.byteLength;
-      onProgress?.({ bytesReceived: bytesWritten, totalBytes: bytesWritten });
     }
     await writable.close();
   } catch (err) {
@@ -361,34 +352,6 @@ export async function openLocalDirectoryWritable(
   };
 }
 
-export async function writeChunksToLocalDirectory(
-  rootHandle: FileSystemDirectoryHandle,
-  relativePath: string,
-  chunks: Uint8Array[],
-  defaultExt = 'mp4'
-): Promise<{ finalPath: string; bytesWritten: number }> {
-  const target = await openLocalDirectoryWritable(rootHandle, relativePath, defaultExt);
-
-  let bytesWritten = 0;
-  try {
-    for (let i = 0; i < chunks.length; i++) {
-      const chunk = chunks[i];
-      if (chunk.byteLength === 0) continue;
-      await target.sink.write(chunk);
-      bytesWritten += chunk.byteLength;
-    }
-    await target.sink.close();
-  } catch (err) {
-    await target.cleanupOnAbort();
-    throw err;
-  }
-
-  return {
-    finalPath: target.finalPath,
-    bytesWritten,
-  };
-}
-
 export function isOpfsSupported(): boolean {
   return (
     typeof navigator !== 'undefined' &&
@@ -427,7 +390,6 @@ async function acquireOpfsLock(name: string): Promise<() => void> {
 }
 
 export interface OpfsTempWritableHandle {
-  filename: string;
   sink: SeekableByteSink;
   /** Returns a disk-backed File reference after sink.close() has completed */
   getFile: () => Promise<File>;
@@ -474,7 +436,6 @@ export async function openOpfsTempWritable(
   };
 
   return {
-    filename,
     sink,
     getFile: () => fileHandle.getFile(),
     dispose,

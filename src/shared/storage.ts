@@ -39,7 +39,6 @@ export const STORAGE_KEYS = {
   RECENT_SUBDIRS: 'recentSubdirs',
   DOWNLOAD_QUEUE: 'downloadQueue',
   LAST_SCAN_RESULT: 'lastScanResult',
-  ACTIVE_SCAN_OPTIONS: 'activeScanOptions',
   TAB_SCAN_CACHE: 'tabScanCache',
   INJECTED_TABS: 'injectedTabs',
   HLS_STREAM_CACHE: 'hlsStreamCache',

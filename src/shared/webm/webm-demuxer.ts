@@ -554,7 +554,7 @@ export class WebmDemuxer {
     this.lastBlockMetaByTrack.set(trackNumber, { timeMs, durationMs });
   }
 
-  private collectResult(clearBuffers: boolean): WebmDemuxResult {
+  drain(): WebmDemuxResult {
     let video: WebmDemuxedTrack | undefined;
     let audio: WebmDemuxedTrack | undefined;
 
@@ -568,19 +568,9 @@ export class WebmDemuxer {
         audio = { info, blocks };
       }
 
-      if (clearBuffers) {
-        this.blocksByTrack.set(trackNumber, []);
-      }
+      this.blocksByTrack.set(trackNumber, []);
     }
 
     return { video, audio };
-  }
-
-  drain(): WebmDemuxResult {
-    return this.collectResult(true);
-  }
-
-  finish(): WebmDemuxResult {
-    return this.collectResult(false);
   }
 }

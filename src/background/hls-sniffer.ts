@@ -124,7 +124,6 @@ export function recordCapturedHlsStream(params: {
     const streamType = params.streamType || list[existingIdx]?.streamType || 'hls';
     const entry: CapturedHlsStream = {
       url: normalized,
-      tabId: params.tabId,
       streamType,
       initiator: params.initiator || list[existingIdx]?.initiator,
       mimeType:

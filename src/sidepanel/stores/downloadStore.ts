@@ -2,7 +2,7 @@ import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 import type { ConflictAction, DownloadQueueState, DownloadTask } from '@/shared/types';
 import { STORAGE_KEYS } from '@/shared/storage';
-import { downloadAndMuxHlsToSink, type HlsDownloadPhase } from '@/shared/hls/hls-downloader';
+import { downloadAndMuxHlsToSink } from '@/shared/hls/hls-downloader';
 import { downloadAndMuxDashToSink } from '@/shared/dash/dash-downloader';
 import { MemorySeekableSink, type SeekableByteSink } from '@/shared/hls/mp4-muxer';
 import {
@@ -23,11 +23,10 @@ interface LiveProgressSample {
   sampledAt: number;
 }
 
-export interface HlsUiTask extends DownloadTask {
+interface HlsUiTask extends DownloadTask {
   isHls: true;
   streamType?: 'hls' | 'dash';
   outputContainer?: 'mp4' | 'webm';
-  hlsPhase?: HlsDownloadPhase;
   hlsDetail?: string;
   hlsPercent?: number;
   completedSegments?: number;
@@ -35,16 +34,15 @@ export interface HlsUiTask extends DownloadTask {
   hlsReferer?: string;
   variantUri?: string;
   saveAs?: boolean;
-  localFsWrittenPath?: string;
 }
 
-export type AnyDownloadTask = DownloadTask | HlsUiTask;
+type AnyDownloadTask = DownloadTask | HlsUiTask;
 
 export function isHlsTask(task: AnyDownloadTask): task is HlsUiTask {
   return (task as HlsUiTask).isHls === true;
 }
 
-export interface EnqueueHlsInput {
+interface EnqueueHlsInput {
   mediaId: string;
   url: string;
   targetRelativePath: string;
@@ -76,7 +74,6 @@ interface HlsRuntimeController {
   paused: boolean;
   resumeWaiters: Array<() => void>;
   localDirHandle?: FileSystemDirectoryHandle | null;
-  ruleId: number;
 }
 
 interface PendingBlobDownload {
@@ -118,7 +115,6 @@ export const useDownloadStore = defineStore('downloads', () => {
   const concurrency = ref(3);
   const statusFilter = ref<'all' | 'active' | 'failed' | 'completed'>('all');
   const liveSamples = ref<Record<string, LiveProgressSample>>({});
-  const isBusy = ref(false);
 
   const hlsControllers = new Map<string, HlsRuntimeController>();
   const pendingBlobDownloads = new Map<number, PendingBlobDownload>();
@@ -419,7 +415,6 @@ export const useDownloadStore = defineStore('downloads', () => {
       paused: false,
       resumeWaiters: [],
       localDirHandle,
-      ruleId,
     };
     hlsControllers.set(task.taskId, ctrl);
 
@@ -429,7 +424,6 @@ export const useDownloadStore = defineStore('downloads', () => {
     task.bytesReceived = 0;
     task.totalBytes = 0;
     task.speedBps = 0;
-    task.hlsPhase = 'probing';
     task.hlsPercent = 0;
     task.hlsDetail = isDash ? '正在解析 DASH 清單…' : '正在解析 HLS 播放清單…';
 
@@ -510,7 +504,6 @@ export const useDownloadStore = defineStore('downloads', () => {
         waitIfPaused,
         onSegmentHosts: (hosts: string[]) => ensureRefererRuleFor(hosts),
         onProgress: (p: {
-          phase: HlsDownloadPhase;
           detail: string;
           completedSegments: number;
           totalSegments: number;
@@ -518,7 +511,6 @@ export const useDownloadStore = defineStore('downloads', () => {
           speedBps: number;
           percent: number;
         }) => {
-          task.hlsPhase = p.phase;
           task.hlsDetail = p.detail;
           task.completedSegments = p.completedSegments;
           task.totalSegments = p.totalSegments;
@@ -565,13 +557,11 @@ export const useDownloadStore = defineStore('downloads', () => {
       task.outputContainer = resolvedContainer;
       task.targetRelativePath = applyOutputContainerExt(task.targetRelativePath, resolvedContainer);
 
-      task.hlsPhase = 'saving';
       task.hlsPercent = 98;
       task.hlsDetail = resolvedContainer === 'webm' ? '正在儲存 WebM 檔案…' : '正在儲存 MP4 檔案…';
       task.totalBytes = result.totalBytes;
 
       if (sinkState.localTarget) {
-        task.localFsWrittenPath = sinkState.localTarget.finalPath;
         task.bytesReceived = result.totalBytes;
         task.totalBytes = result.totalBytes;
         sinkState.localTarget = null;
@@ -680,7 +670,6 @@ export const useDownloadStore = defineStore('downloads', () => {
       isHls: true,
       streamType,
       outputContainer,
-      hlsPhase: 'probing',
       hlsPercent: 0,
       hlsDetail: '等待開始…',
       hlsReferer: input.hlsReferer,
@@ -694,7 +683,6 @@ export const useDownloadStore = defineStore('downloads', () => {
         paused: false,
         resumeWaiters: [],
         localDirHandle: input.localDirHandle,
-        ruleId: 0,
       });
     }
 
@@ -802,22 +790,16 @@ export const useDownloadStore = defineStore('downloads', () => {
   async function sendControl(payload: {
     action: 'pause' | 'resume' | 'cancel' | 'retry' | 'retry_via_tab' | 'clear_completed' | 'show';
     taskId?: string;
-    batchId?: string;
     all?: boolean;
   }): Promise<void> {
     const handledExclusively = controlHlsTasks(payload);
     if (handledExclusively) return;
 
-    isBusy.value = true;
-    try {
-      const state = await sendRuntimeMessage<DownloadQueueState>({
-        type: 'CONTROL_DOWNLOAD',
-        payload,
-      });
-      applyQueueState(state);
-    } finally {
-      isBusy.value = false;
-    }
+    const state = await sendRuntimeMessage<DownloadQueueState>({
+      type: 'CONTROL_DOWNLOAD',
+      payload,
+    });
+    applyQueueState(state);
   }
 
   function getTaskMetrics(task: AnyDownloadTask): {
@@ -878,18 +860,14 @@ export const useDownloadStore = defineStore('downloads', () => {
   }
 
   return {
-    tasks,
-    hlsTasks,
     concurrency,
     statusFilter,
-    isBusy,
     counts,
     overallPercent,
     totalSpeedBps,
     estimatedRemainingSeconds,
     filteredTasks,
     init,
-    fetchQueueState,
     enqueueHlsDownload,
     enqueueHlsBatch,
     sendControl,

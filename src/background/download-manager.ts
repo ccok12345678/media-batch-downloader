@@ -291,17 +291,15 @@ export async function reconcileQueueState(): Promise<DownloadQueueState> {
 export async function controlDownloadQueue(payload: {
   action: 'pause' | 'resume' | 'cancel' | 'retry' | 'retry_via_tab' | 'clear_completed' | 'show';
   taskId?: string;
-  batchId?: string;
   all?: boolean;
 }): Promise<DownloadQueueState> {
   return serializeQueueOp(async () => {
     const state = await getDownloadQueueState();
-    const { action, taskId, batchId, all } = payload;
+    const { action, taskId, all } = payload;
 
     const matchTarget = (t: DownloadTask): boolean => {
       if (all) return true;
       if (taskId) return t.taskId === taskId;
-      if (batchId) return t.batchId === batchId;
       return false;
     };
 

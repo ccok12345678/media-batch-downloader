@@ -306,9 +306,6 @@ export class StreamingWebmMuxer {
         const lastVideoMs = this.pendingVideo[this.pendingVideo.length - 1].timeMs;
         const lastAudioMs = this.pendingAudio[this.pendingAudio.length - 1].timeMs;
         watermarkMs = Math.min(lastVideoMs, lastAudioMs);
-      } else {
-        // Safety valve: one track is unusually behind/empty; emit half the queued track
-        watermarkMs = Number.POSITIVE_INFINITY;
       }
     }
 

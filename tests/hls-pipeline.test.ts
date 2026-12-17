@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { parseM3u8 } from '@/shared/hls/m3u8-parser';
 import { buildAes128Iv, decryptAes128Cbc } from '@/shared/hls/hls-crypto';
-import { parseH264SpsDimensions, splitAnnexBNalus, TsDemuxer } from '@/shared/hls/ts-demuxer';
+import { parseH264SpsDimensions, TsDemuxer } from '@/shared/hls/ts-demuxer';
 import { Fmp4Demuxer } from '@/shared/hls/fmp4-demuxer';
-import { MemorySeekableSink, muxToMp4, StreamingMp4Muxer } from '@/shared/hls/mp4-muxer';
-import { downloadAndMuxHls, downloadAndMuxHlsToSink } from '@/shared/hls/hls-downloader';
+import { MemorySeekableSink, StreamingMp4Muxer } from '@/shared/hls/mp4-muxer';
+import { downloadAndMuxHlsToSink } from '@/shared/hls/hls-downloader';
 import { BufferedFileWritableSink } from '@/shared/fs-access';
 import { isHlsNetworkRequest } from '@/background/hls-sniffer';
 import { buildBatchRenamePlan } from '@/shared/rename-engine';
@@ -329,14 +329,14 @@ seg0.ts
     );
   });
 
-  it('demuxes synthetic MPEG-TS (H.264 + AAC ADTS) and muxes a valid fast-start progressive MP4', async () => {
+  it('demuxes synthetic MPEG-TS (H.264 + AAC ADTS) and muxes a valid streaming MP4', async () => {
     const dims = parseH264SpsDimensions(SAMPLE_H264_SPS);
     expect(dims).toEqual({ width: 320, height: 240 });
 
     const demuxer = new TsDemuxer();
     demuxer.appendSegment(buildSyntheticTsSegment(90_000, true));
     demuxer.appendSegment(buildSyntheticTsSegment(96_000, true));
-    const demuxed = demuxer.finish();
+    const demuxed = demuxer.drain();
 
     expect(demuxed.video).toBeDefined();
     expect(demuxed.video?.samples).toHaveLength(4);
@@ -350,14 +350,18 @@ seg0.ts
     expect(demuxed.audio?.sampleRate).toBe(48000);
     expect(demuxed.audio?.channelCount).toBe(2);
 
-    const mp4 = muxToMp4(demuxed);
-    const blob = mp4.toBlob();
+    const sink = new MemorySeekableSink();
+    const muxer = new StreamingMp4Muxer(sink);
+    await muxer.appendVideoTrack(demuxed.video!);
+    await muxer.appendAudioTrack(demuxed.audio!);
+    const mp4 = await muxer.finalize();
+    const blob = sink.toBlob();
     expect(blob.type).toBe('video/mp4');
     const bytes = new Uint8Array(await blob.arrayBuffer());
     expect(bytes.byteLength).toBe(mp4.totalBytes);
 
-    // Fast-start progressive MP4 top-level layout: ftyp -> moov -> mdat
-    expect(readTopLevelBoxTypes(bytes)).toEqual(['ftyp', 'moov', 'mdat']);
+    // Streaming MP4 top-level layout: ftyp -> free -> mdat -> moov
+    expect(readTopLevelBoxTypes(bytes)).toEqual(['ftyp', 'free', 'mdat', 'moov']);
     expect(asciiContains(bytes, 'avc1')).toBe(true);
     expect(asciiContains(bytes, 'avcC')).toBe(true);
     expect(asciiContains(bytes, 'mp4a')).toBe(true);
@@ -366,7 +370,7 @@ seg0.ts
     expect(asciiContains(bytes, 'stss')).toBe(true);
   });
 
-  it('demuxes fMP4 init + moof/mdat media segments and remuxes to progressive MP4', async () => {
+  it('demuxes fMP4 init + moof/mdat media segments and remuxes to streaming MP4', async () => {
     // Build a valid minimal fMP4 init segment + moof/mdat segment
     const box = (type: string, ...parts: Uint8Array[]): Uint8Array => {
       const len = 8 + parts.reduce((s, p) => s + p.byteLength, 0);
@@ -436,17 +440,20 @@ seg0.ts
     const demuxer = new Fmp4Demuxer();
     demuxer.appendInitSegment(initSeg);
     demuxer.appendMediaSegment(mediaSeg);
-    const demuxed = demuxer.finish();
+    const demuxed = demuxer.drain();
 
     expect(demuxed.video?.samples).toHaveLength(1);
     expect(demuxed.video?.samples[0].data).toEqual(samplePayload);
 
-    const mp4 = muxToMp4(demuxed);
-    const bytes = new Uint8Array(await mp4.toBlob().arrayBuffer());
-    expect(readTopLevelBoxTypes(bytes)).toEqual(['ftyp', 'moov', 'mdat']);
+    const sink = new MemorySeekableSink();
+    const muxer = new StreamingMp4Muxer(sink);
+    await muxer.appendVideoTrack(demuxed.video!);
+    await muxer.finalize();
+    const bytes = new Uint8Array(await sink.toBlob().arrayBuffer());
+    expect(readTopLevelBoxTypes(bytes)).toEqual(['ftyp', 'free', 'mdat', 'moov']);
   });
 
-  it('runs full end-to-end downloadAndMuxHls with Master Playlist, AES-128 decryption, and separate ADTS audio', async () => {
+  it('runs full end-to-end downloadAndMuxHlsToSink with Master Playlist, AES-128 decryption, and separate ADTS audio', async () => {
     const keyBytes = new Uint8Array(16).fill(0x5a);
     const seg0Plain = buildSyntheticTsSegment(0, false); // video-only TS
     const iv0 = buildAes128Iv(0);
@@ -506,8 +513,10 @@ seg0.ts
     };
 
     const phases: string[] = [];
-    const result = await downloadAndMuxHls({
+    const sink = new MemorySeekableSink();
+    const result = await downloadAndMuxHlsToSink({
       playlistUrl: 'https://stream.test/master.m3u8',
+      sink,
       fetcher,
       onProgress: (p) => phases.push(p.phase),
     });
@@ -519,8 +528,8 @@ seg0.ts
     expect(phases).toContain('downloading');
     expect(phases).toContain('muxing');
 
-    const mp4Bytes = new Uint8Array(await result.mp4.toBlob().arrayBuffer());
-    expect(readTopLevelBoxTypes(mp4Bytes)).toEqual(['ftyp', 'moov', 'mdat']);
+    const mp4Bytes = new Uint8Array(await sink.toBlob().arrayBuffer());
+    expect(readTopLevelBoxTypes(mp4Bytes)).toEqual(['ftyp', 'free', 'mdat', 'moov']);
     expect(asciiContains(mp4Bytes, 'avc1')).toBe(true);
     expect(asciiContains(mp4Bytes, 'mp4a')).toBe(true);
   });
@@ -564,7 +573,7 @@ seg0.ts
     refDemuxer.appendSegment(seg0);
     refDemuxer.markDiscontinuity();
     refDemuxer.appendSegment(seg1);
-    const refDemuxed = refDemuxer.finish();
+    const refDemuxed = refDemuxer.drain();
 
     // Streaming demux + StreamingMp4Muxer
     const sink = new MemorySeekableSink(1024);
@@ -879,16 +888,6 @@ seg0.ts
     // Frame 2 (B-slice)
     const bNalu = new Uint8Array([0x41, 0x9e, 0x42, 0x78, 0x85, 0x7f, 0x11, 0x22]);
 
-    // Verify splitAnnexBNalus itself preserves `00 00 03 00` followed by extra trailing 00 padding
-    const annexBCheck = new Uint8Array([
-      0x00, 0x00, 0x00, 0x01, ...idrNalu, 0x00, // extra Annex-B trailing_zero_8bits
-      0x00, 0x00, 0x00, 0x01, ...pNalu,
-    ]);
-    const split = splitAnnexBNalus(annexBCheck);
-    expect(split).toHaveLength(2);
-    expect(split[0]).toEqual(idrNalu);
-    expect(split[1]).toEqual(pNalu);
-
     // Build unaligned PES payloads mimicking ISO 13818-1 data_alignment_indicator = 0
     // PES #0: AUD + SPS + PPS + first 8 bytes of IDR
     const pes0Es = new Uint8Array([
@@ -940,7 +939,7 @@ seg0.ts
 
     const demuxer = new TsDemuxer();
     demuxer.appendSegment(seg);
-    const demuxed = demuxer.finish();
+    const demuxed = demuxer.drain();
 
     expect(demuxed.video).toBeDefined();
     expect(demuxed.video?.samples).toHaveLength(3);
@@ -1008,7 +1007,7 @@ seg0.ts
 
     const demuxer = new TsDemuxer();
     demuxer.appendSegment(seg);
-    const demuxed = demuxer.finish();
+    const demuxed = demuxer.drain();
 
     expect(demuxed.audio).toBeDefined();
     expect(demuxed.audio?.sampleRate).toBe(44100);

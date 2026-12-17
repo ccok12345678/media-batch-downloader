@@ -13,19 +13,17 @@ export const DEFAULT_FILTER_CONFIG: FilterConfig = {
   filenameCaseSensitive: false,
   minWidth: undefined,
   minHeight: undefined,
-  minFileSize: undefined,
-  maxFileSize: undefined,
   hideRestricted: false,
 };
 
-export interface FilterValidationErrors {
+interface FilterValidationErrors {
   urlInclude?: string;
   urlExclude?: string;
   filenameInclude?: string;
   filenameExclude?: string;
 }
 
-export interface FilterResult {
+interface FilterResult {
   items: MediaItem[];
   errors: FilterValidationErrors;
 }
@@ -161,18 +159,6 @@ export function filterMediaItems(items: MediaItem[], config: FilterConfig): Filt
     }
     if (typeof config.minHeight === 'number' && config.minHeight > 0) {
       if (typeof item.height === 'number' && item.height < config.minHeight) {
-        return false;
-      }
-    }
-
-    // 8. File size range (if item has known fileSize)
-    if (typeof config.minFileSize === 'number' && config.minFileSize > 0) {
-      if (typeof item.fileSize === 'number' && item.fileSize < config.minFileSize) {
-        return false;
-      }
-    }
-    if (typeof config.maxFileSize === 'number' && config.maxFileSize > 0) {
-      if (typeof item.fileSize === 'number' && item.fileSize > config.maxFileSize) {
         return false;
       }
     }

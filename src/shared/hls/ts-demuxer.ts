@@ -253,27 +253,6 @@ function findAnnexBStartCode(
   return null;
 }
 
-/**
- * Splits Annex-B byte stream into raw NAL units (without start codes).
- */
-export function splitAnnexBNalus(data: Uint8Array): Uint8Array[] {
-  const nalus: Uint8Array[] = [];
-  const len = data.byteLength;
-
-  let current = findAnnexBStartCode(data, 0);
-  while (current) {
-    const naluStart = current.index + current.length;
-    const next = findAnnexBStartCode(data, naluStart);
-    const naluEnd = trimTrailingAnnexBZeros(data, naluStart, next ? next.index : len);
-    if (naluEnd > naluStart) {
-      nalus.push(data.subarray(naluStart, naluEnd));
-    }
-    current = next;
-  }
-
-  return nalus;
-}
-
 function packLengthPrefixedNalus(nalus: Uint8Array[]): Uint8Array {
   let total = 0;
   for (let i = 0; i < nalus.length; i++) {
@@ -498,7 +477,7 @@ export class TsDemuxer {
   /**
    * Appends a single MPEG-TS or raw ADTS AAC segment into the demuxer.
    */
-  appendSegment(segmentData: Uint8Array, segmentDurationSec = 0): void {
+  appendSegment(segmentData: Uint8Array): void {
     if (segmentData.byteLength === 0) return;
 
     if (this.pendingDiscontinuity) {
@@ -514,7 +493,7 @@ export class TsDemuxer {
     }
 
     if (isAdtsBuffer(segmentData)) {
-      this.parseStandaloneAdts(segmentData, segmentDurationSec);
+      this.parseStandaloneAdts(segmentData);
       return;
     }
   }
@@ -1038,7 +1017,7 @@ export class TsDemuxer {
     }
   }
 
-  private parseStandaloneAdts(data: Uint8Array, segmentDurationSec: number): void {
+  private parseStandaloneAdts(data: Uint8Array): void {
     this.audioCodec = 'mp4a';
     const { offset, privTimestamp } = skipId3v2Header(data);
     let basePts: number;
@@ -1051,11 +1030,7 @@ export class TsDemuxer {
       basePts = this.discontinuityAudioOffset;
     }
 
-    const beforeCount = this.audioSamples.length;
     this.extractAdtsFrames(data.subarray(offset), basePts, false);
-    if (this.audioSamples.length === beforeCount && segmentDurationSec > 0) {
-      // Nothing extracted
-    }
   }
 
   private extractAdtsFrames(incoming: Uint8Array, pesBasePts: number, carryRemainder: boolean): void {
@@ -1180,13 +1155,6 @@ export class TsDemuxer {
     this.videoSamples = [];
     this.audioSamples = [];
     return result;
-  }
-
-  finish(): DemuxResult {
-    this.flushPes();
-    this.flushVideoStream();
-    this.resetAudioRemainder();
-    return this.buildDemuxResult();
   }
 
   private buildDemuxResult(): DemuxResult {
