@@ -1,9 +1,17 @@
 import type { ConflictAction } from '../shared/types';
-import { extFromMime, extractFilenameAndExt } from '../shared/url-utils';
+import { extFromMime, extractFilenameAndExt, inferMediaTypeFromExt } from '../shared/url-utils';
 import { sanitizeFilenameWithExt, sanitizeRelativeSubdir } from '../shared/rename-engine';
 
 const PENDING_INTENTS_KEY = 'pendingFilenameIntents';
 const INTENT_TTL_MS = 5 * 60 * 1000;
+
+let intentOpChain: Promise<unknown> = Promise.resolve();
+
+function serializeIntentOp<T>(fn: () => Promise<T>): Promise<T> {
+  const next = intentOpChain.then(fn, fn);
+  intentOpChain = next.catch(() => {});
+  return next;
+}
 
 export interface PendingFilenameIntent {
   id: string;
@@ -35,33 +43,39 @@ async function writePendingIntents(intents: PendingFilenameIntent[]): Promise<vo
 async function registerPendingFilenameIntent(
   intent: Omit<PendingFilenameIntent, 'id' | 'createdAt'>
 ): Promise<string> {
-  const id = `intent_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-  const current = await readPendingIntents();
-  current.push({
-    ...intent,
-    id,
-    createdAt: Date.now(),
+  return serializeIntentOp(async () => {
+    const id = `intent_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const current = await readPendingIntents();
+    current.push({
+      ...intent,
+      id,
+      createdAt: Date.now(),
+    });
+    await writePendingIntents(current);
+    return id;
   });
-  await writePendingIntents(current);
-  return id;
 }
 
 async function bindDownloadIdToIntent(
   intentId: string,
   chromeDownloadId: number
 ): Promise<void> {
-  const current = await readPendingIntents();
-  const target = current.find((i) => i.id === intentId);
-  if (target) {
-    target.chromeDownloadId = chromeDownloadId;
-    await writePendingIntents(current);
-  }
+  return serializeIntentOp(async () => {
+    const current = await readPendingIntents();
+    const target = current.find((i) => i.id === intentId);
+    if (target) {
+      target.chromeDownloadId = chromeDownloadId;
+      await writePendingIntents(current);
+    }
+  });
 }
 
 async function removePendingIntent(intentId: string): Promise<void> {
-  const current = await readPendingIntents();
-  const filtered = current.filter((i) => i.id !== intentId);
-  await writePendingIntents(filtered);
+  return serializeIntentOp(async () => {
+    const current = await readPendingIntents();
+    const filtered = current.filter((i) => i.id !== intentId);
+    await writePendingIntents(filtered);
+  });
 }
 
 /**
@@ -120,15 +134,16 @@ export function resolveFinalRelativePath(
   const safeSubdir = sanitizeRelativeSubdir(rawSubdir);
 
   const dotIdx = rawFile.lastIndexOf('.');
-  const hasKnownExt =
-    dotIdx > 0 &&
-    dotIdx < rawFile.length - 1 &&
-    /^[a-z0-9]{1,8}$/i.test(rawFile.slice(dotIdx + 1));
+  const candidateExt =
+    dotIdx > 0 && dotIdx < rawFile.length - 1 ? rawFile.slice(dotIdx + 1) : '';
+  const hasKnownMediaExt =
+    Boolean(candidateExt) &&
+    /^[a-z0-9]{1,8}$/i.test(candidateExt) &&
+    inferMediaTypeFromExt(candidateExt) !== null;
 
-  if (hasKnownExt) {
+  if (hasKnownMediaExt) {
     const stem = rawFile.slice(0, dotIdx);
-    const ext = rawFile.slice(dotIdx + 1);
-    const safeFile = sanitizeFilenameWithExt(stem, ext);
+    const safeFile = sanitizeFilenameWithExt(stem, candidateExt);
     return safeSubdir ? `${safeSubdir}/${safeFile}` : safeFile;
   }
 
@@ -137,6 +152,12 @@ export function resolveFinalRelativePath(
   if (!inferredExt && browserSuggestedFilename) {
     const fromBrowser = extractFilenameAndExt(browserSuggestedFilename);
     inferredExt = fromBrowser.ext;
+  }
+
+  if (!inferredExt && candidateExt && /^[a-z0-9]{1,8}$/i.test(candidateExt)) {
+    const stem = rawFile.slice(0, dotIdx);
+    const safeFile = sanitizeFilenameWithExt(stem, candidateExt);
+    return safeSubdir ? `${safeSubdir}/${safeFile}` : safeFile;
   }
 
   const safeFile = sanitizeFilenameWithExt(rawFile, inferredExt);
@@ -148,22 +169,28 @@ export async function handleDeterminingFilename(
   suggest: (suggestion?: chrome.downloads.FilenameSuggestion) => void
 ): Promise<void> {
   try {
-    const intents = await readPendingIntents();
-    const matchIndex = intents.findIndex(
-      (i) =>
-        i.chromeDownloadId === downloadItem.id ||
-        (i.chromeDownloadId === undefined &&
-          (i.url === downloadItem.url || i.url === downloadItem.finalUrl))
-    );
+    const intent = await serializeIntentOp(async () => {
+      const intents = await readPendingIntents();
+      const matchIndex = intents.findIndex(
+        (i) =>
+          i.chromeDownloadId === downloadItem.id ||
+          (i.chromeDownloadId === undefined &&
+            (i.url === downloadItem.url || i.url === downloadItem.finalUrl))
+      );
 
-    if (matchIndex === -1) {
+      if (matchIndex === -1) {
+        return null;
+      }
+
+      const [matched] = intents.splice(matchIndex, 1);
+      await writePendingIntents(intents);
+      return matched;
+    });
+
+    if (!intent) {
       suggest();
       return;
     }
-
-    const intent = intents[matchIndex];
-    intents.splice(matchIndex, 1);
-    await writePendingIntents(intents);
 
     const finalPath = resolveFinalRelativePath(
       intent.targetRelativePath,

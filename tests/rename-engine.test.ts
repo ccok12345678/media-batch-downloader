@@ -51,8 +51,10 @@ const SAMPLE_ITEMS: MediaItem[] = [
 ];
 
 describe('rename-engine', () => {
-  it('sanitizes illegal characters, trailing dots, Windows reserved names, and long names', () => {
+  it('sanitizes illegal characters, leading/trailing dots, Windows reserved names, and long names', () => {
     expect(sanitizeSegment('a/b\\c:d*e?f"g<h>i|j...')).toBe('a_b_c_d_e_f_g_h_i_j');
+    expect(sanitizeSegment('...NET 9 Tutorial')).toBe('NET 9 Tutorial');
+    expect(sanitizeSegment('...')).toBe('media');
     expect(sanitizeSegment('CON')).toBe('CON_');
     expect(sanitizeSegment('nul')).toBe('nul_');
     expect(sanitizeSegment('COM1')).toBe('COM1_');

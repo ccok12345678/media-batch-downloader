@@ -50,6 +50,7 @@ function appendSubdirToken(token: string): void {
 }
 
 function appendTemplateToken(token: string): void {
+  settings.value.defaultRename.enabled = true;
   settings.value.defaultRename.template = appendTemplateTokenValue(
     settings.value.defaultRename.template,
     token

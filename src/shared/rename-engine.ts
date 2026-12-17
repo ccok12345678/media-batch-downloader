@@ -4,7 +4,7 @@ import type {
   RenameConfig,
 } from './types';
 
-const ILLEGAL_CHARS_REGEX = /[<>:"/\\|?*\x00-\x1f]/g;
+const ILLEGAL_CHARS_REGEX = /[<>:"/\\|?*\x00-\x1f\x7f]/g;
 const WINDOWS_RESERVED_NAMES = new Set([
   'CON',
   'PRN',
@@ -71,6 +71,7 @@ export function sanitizeSegment(raw: string, maxLength = 120): string {
     .replace(ILLEGAL_CHARS_REGEX, '_')
     .replace(/\s+/g, ' ')
     .trim()
+    .replace(/^\.+/g, '')
     .replace(/\.+$/g, '')
     .trim();
 

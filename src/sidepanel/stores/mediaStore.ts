@@ -96,6 +96,9 @@ export const useMediaStore = defineStore('media', () => {
   const globalDefaultLocation = ref<DownloadLocationConfig>(
     structuredClone(DEFAULT_USER_SETTINGS.defaultLocation)
   );
+  const globalDefaultRename = ref<RenameConfig>(
+    structuredClone(DEFAULT_USER_SETTINGS.defaultRename)
+  );
   const locationConfig = ref<DownloadLocationConfig>(
     structuredClone(DEFAULT_USER_SETTINGS.defaultLocation)
   );
@@ -126,6 +129,9 @@ export const useMediaStore = defineStore('media', () => {
   const selectedHlsVariant = ref<Record<string, string>>({});
   let hlsStorageListener:
     | ((changes: Record<string, chrome.storage.StorageChange>, areaName: string) => void)
+    | null = null;
+  let tabUpdatedListener:
+    | ((tabId: number, changeInfo: chrome.tabs.OnUpdatedInfo, tab: chrome.tabs.Tab) => void)
     | null = null;
 
   // Keep raw captures for incremental scans and deduplication, even when a
@@ -298,6 +304,7 @@ export const useMediaStore = defineStore('media', () => {
       loadDirectoryHandle().catch(() => null),
     ]);
     globalDefaultLocation.value = structuredClone(settings.defaultLocation);
+    globalDefaultRename.value = structuredClone(settings.defaultRename);
     locationConfig.value = structuredClone(settings.defaultLocation);
     renameConfig.value = structuredClone(settings.defaultRename);
     recentSubdirs.value = recents;
@@ -830,8 +837,65 @@ export const useMediaStore = defineStore('media', () => {
   }
 
   function bindLiveHlsWatcher(): void {
+    if (!tabUpdatedListener && chrome.tabs?.onUpdated) {
+      tabUpdatedListener = (tabId, changeInfo, tab) => {
+        if (typeof changeInfo.title !== 'string' && typeof changeInfo.url !== 'string') return;
+        const nextTitle = tab.title || changeInfo.title || '';
+        const nextUrl = tab.url || changeInfo.url || '';
+
+        const existingTab = tabs.value.find((t) => t.id === tabId);
+        if (existingTab) {
+          if (nextTitle) existingTab.title = nextTitle;
+          if (nextUrl) {
+            existingTab.url = nextUrl;
+            existingTab.domain = extractDomain(nextUrl);
+          }
+        }
+
+        if (nextTitle) {
+          let changedAny = false;
+          const updatedItems = rawItems.value.map((item) => {
+            if (
+              item.sourceTabIds[0] === tabId &&
+              (!nextUrl || !item.primaryTabUrl || item.primaryTabUrl === nextUrl) &&
+              item.primaryTabTitle !== nextTitle
+            ) {
+              changedAny = true;
+              return { ...item, primaryTabTitle: nextTitle };
+            }
+            return item;
+          });
+          if (changedAny) {
+            rawItems.value = updatedItems;
+          }
+        }
+      };
+      chrome.tabs.onUpdated.addListener(tabUpdatedListener);
+    }
+
     if (hlsStorageListener || !chrome.storage?.onChanged) return;
     hlsStorageListener = (changes, areaName) => {
+      if (areaName === 'sync' && changes[STORAGE_KEYS.USER_SETTINGS]?.newValue) {
+        void (async () => {
+          const nextSettings = await getUserSettings();
+          const locationMatchesPrevDefault =
+            JSON.stringify(locationConfig.value) === JSON.stringify(globalDefaultLocation.value);
+          const renameMatchesPrevDefault =
+            JSON.stringify(renameConfig.value) === JSON.stringify(globalDefaultRename.value);
+
+          globalDefaultLocation.value = structuredClone(nextSettings.defaultLocation);
+          globalDefaultRename.value = structuredClone(nextSettings.defaultRename);
+
+          if (locationMatchesPrevDefault) {
+            locationConfig.value = structuredClone(nextSettings.defaultLocation);
+          }
+          if (renameMatchesPrevDefault) {
+            renameConfig.value = structuredClone(nextSettings.defaultRename);
+          }
+        })();
+        return;
+      }
+
       if (areaName !== 'session') return;
       const changed = changes[STORAGE_KEYS.HLS_STREAM_CACHE]?.newValue as
         | Record<string, CapturedHlsStream[]>
@@ -844,69 +908,112 @@ export const useMediaStore = defineStore('media', () => {
       }
       if (relevantTabIds.size === 0) return;
 
-      const byUrl = new Map(rawItems.value.map(item => [item.url, item]));
-      let updated = false;
-      const newItems: MediaItem[] = [];
-
-      for (const tabId of relevantTabIds) {
-        const capturedList = changed[String(tabId)];
-        if (!Array.isArray(capturedList) || capturedList.length === 0) continue;
-
-        const tabMeta = scannedTabLookup.value.get(tabId);
-        const tabRecord = tabs.value.find((t) => t.id === tabId);
-        const preview = streamPreview(rawItems.value.filter((item) => item.sourceTabIds.includes(tabId)));
-
-        for (const stream of capturedList) {
-          if (!stream?.url) continue;
-          const existing = byUrl.get(stream.url);
-          if (existing) {
-            if (!existing.sourceTabIds.includes(tabId)) {
-              existing.sourceTabIds.push(tabId);
-              updated = true;
-            }
-            if (getStreamType(existing) === 'hls' && existing.sourceTag !== 'webrequest-hls') {
-              existing.sourceTag = 'webrequest-hls';
-              updated = true;
-            }
-            continue;
-          }
-          const streamType =
-            stream.streamType ?? detectStreamType(stream.url, stream.mimeType) ?? 'hls';
-          const defaultExt = streamType === 'dash' ? 'mpd' : 'm3u8';
-          const defaultMime =
-            streamType === 'dash' ? 'application/dash+xml' : 'application/vnd.apple.mpegurl';
-          const { filename, ext } = extractFilenameAndExt(stream.url, stream.mimeType);
-          const captured: MediaItem = {
-            id: hashString(stream.url),
-            url: stream.url,
-            type: 'video',
-            ext: ext || defaultExt,
-            mimeType: stream.mimeType || defaultMime,
-            originalFilename: filename,
-            ...preview,
-            sourceTabIds: [tabId],
-            primaryTabTitle: tabMeta?.title || tabRecord?.title || `Tab ${tabId}`,
-            primaryTabUrl: tabRecord?.url || stream.initiator || '',
-            domain: extractDomain(stream.url),
-            sourceTag: streamType === 'dash' ? 'webrequest-dash' : 'webrequest-hls',
-            streamType,
-            hlsReferer: resolveStreamReferer(tabRecord?.url, stream.initiator),
-            restricted: false,
-          };
-          newItems.push(captured);
-          byUrl.set(stream.url, captured);
+      void (async () => {
+        const liveTabMap = new Map<number, chrome.tabs.Tab>();
+        if (typeof chrome.tabs?.get === 'function') {
+          await Promise.all(
+            Array.from(relevantTabIds).map(async (tabId) => {
+              const capturedList = changed[String(tabId)];
+              if (!Array.isArray(capturedList) || capturedList.length === 0) return;
+              try {
+                const liveTab = await chrome.tabs.get(tabId);
+                if (liveTab) {
+                  liveTabMap.set(tabId, liveTab);
+                  const existingTab = tabs.value.find((t) => t.id === tabId);
+                  if (existingTab) {
+                    if (liveTab.title) existingTab.title = liveTab.title;
+                    if (liveTab.url) {
+                      existingTab.url = liveTab.url;
+                      existingTab.domain = extractDomain(liveTab.url);
+                    }
+                  }
+                }
+              } catch {
+                // tab may have been closed
+              }
+            })
+          );
         }
-      }
 
-      if (updated || newItems.length) rawItems.value = [...newItems, ...rawItems.value];
-      if (newItems.length > 0) {
-        const visible = newItems.filter(item => !parents.value.has(item.id));
-        if (!visible.length) return;
-        const hasHls = visible.some((i) => i.streamType === 'hls');
-        const hasDash = visible.some((i) => i.streamType === 'dash');
-        const label = hasHls && hasDash ? 'HLS / DASH' : hasDash ? 'DASH' : 'HLS';
-        showToast('ok', `偵測到 ${visible.length} 個新的 ${label} 串流（可直接合併下載）`);
-      }
+        const byUrl = new Map(rawItems.value.map((item) => [item.url, item]));
+        let updated = false;
+        const newItems: MediaItem[] = [];
+
+        for (const tabId of relevantTabIds) {
+          const capturedList = changed[String(tabId)];
+          if (!Array.isArray(capturedList) || capturedList.length === 0) continue;
+
+          const liveTab = liveTabMap.get(tabId);
+          const tabMeta = scannedTabLookup.value.get(tabId);
+          const tabRecord = tabs.value.find((t) => t.id === tabId);
+          const resolvedTabTitle =
+            liveTab?.title || tabRecord?.title || tabMeta?.title || `Tab ${tabId}`;
+          const resolvedTabUrl = liveTab?.url || tabRecord?.url || '';
+          const preview = streamPreview(
+            rawItems.value.filter((item) => item.sourceTabIds.includes(tabId))
+          );
+
+          for (const stream of capturedList) {
+            if (!stream?.url) continue;
+            const existing = byUrl.get(stream.url);
+            if (existing) {
+              if (!existing.sourceTabIds.includes(tabId)) {
+                existing.sourceTabIds.push(tabId);
+                updated = true;
+              }
+              if (getStreamType(existing) === 'hls' && existing.sourceTag !== 'webrequest-hls') {
+                existing.sourceTag = 'webrequest-hls';
+                updated = true;
+              }
+              if (
+                liveTab?.title &&
+                existing.sourceTabIds[0] === tabId &&
+                (!resolvedTabUrl || !existing.primaryTabUrl || existing.primaryTabUrl === resolvedTabUrl) &&
+                existing.primaryTabTitle !== liveTab.title
+              ) {
+                existing.primaryTabTitle = liveTab.title;
+                updated = true;
+              }
+              continue;
+            }
+            const streamType =
+              stream.streamType ?? detectStreamType(stream.url, stream.mimeType) ?? 'hls';
+            const defaultExt = streamType === 'dash' ? 'mpd' : 'm3u8';
+            const defaultMime =
+              streamType === 'dash' ? 'application/dash+xml' : 'application/vnd.apple.mpegurl';
+            const { filename, ext } = extractFilenameAndExt(stream.url, stream.mimeType);
+            const captured: MediaItem = {
+              id: hashString(stream.url),
+              url: stream.url,
+              type: 'video',
+              ext: ext || defaultExt,
+              mimeType: stream.mimeType || defaultMime,
+              originalFilename: filename,
+              ...preview,
+              sourceTabIds: [tabId],
+              primaryTabTitle: resolvedTabTitle,
+              primaryTabUrl: resolvedTabUrl || stream.initiator || '',
+              domain: extractDomain(stream.url),
+              sourceTag: streamType === 'dash' ? 'webrequest-dash' : 'webrequest-hls',
+              streamType,
+              hlsReferer: resolveStreamReferer(resolvedTabUrl || undefined, stream.initiator),
+              restricted: false,
+            };
+            newItems.push(captured);
+            byUrl.set(stream.url, captured);
+          }
+        }
+
+        if (updated || newItems.length) rawItems.value = [...newItems, ...rawItems.value];
+        if (newItems.length > 0) {
+          const visible = newItems.filter((item) => !parents.value.has(item.id));
+          if (!visible.length) return;
+          const hasHls = visible.some((i) => i.streamType === 'hls');
+          const hasDash = visible.some((i) => i.streamType === 'dash');
+          const label = hasHls && hasDash ? 'HLS / DASH' : hasDash ? 'DASH' : 'HLS';
+          showToast('ok', `偵測到 ${visible.length} 個新的 ${label} 串流（可直接合併下載）`);
+        }
+      })();
     };
     chrome.storage.onChanged.addListener(hlsStorageListener);
   }
@@ -915,6 +1022,10 @@ export const useMediaStore = defineStore('media', () => {
     if (hlsStorageListener && chrome.storage?.onChanged) {
       chrome.storage.onChanged.removeListener(hlsStorageListener);
       hlsStorageListener = null;
+    }
+    if (tabUpdatedListener && chrome.tabs?.onUpdated) {
+      chrome.tabs.onUpdated.removeListener(tabUpdatedListener);
+      tabUpdatedListener = null;
     }
   }
 

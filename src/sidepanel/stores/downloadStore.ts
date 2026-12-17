@@ -67,11 +67,11 @@ function applyOutputContainerExt(relativePath: string, container: 'mp4' | 'webm'
   if (container === 'webm') {
     if (/\.webm$/i.test(trimmed)) return trimmed;
     if (/\.mp4$/i.test(trimmed)) return trimmed.replace(/\.mp4$/i, '.webm');
-    return /\.[a-z0-9]{1,8}$/i.test(trimmed) ? trimmed : `${trimmed}.webm`;
+    return `${trimmed}.webm`;
   }
   if (/\.mp4$/i.test(trimmed)) return trimmed;
   if (/\.webm$/i.test(trimmed)) return trimmed.replace(/\.webm$/i, '.mp4');
-  return /\.[a-z0-9]{1,8}$/i.test(trimmed) ? trimmed : `${trimmed}.mp4`;
+  return `${trimmed}.mp4`;
 }
 
 interface HlsRuntimeController {
@@ -447,11 +447,14 @@ export const useDownloadStore = defineStore('downloads', () => {
     ): Promise<void> => {
       const blobUrl = URL.createObjectURL(blob);
       try {
-        const downloadId = await chrome.downloads.download({
-          url: blobUrl,
-          filename: task.targetRelativePath,
-          conflictAction: task.conflictAction,
-          saveAs: Boolean(task.saveAs),
+        const { downloadId } = await sendRuntimeMessage<{ downloadId: number }>({
+          type: 'DOWNLOAD_SINGLE',
+          payload: {
+            url: blobUrl,
+            filename: task.targetRelativePath,
+            conflictAction: task.conflictAction,
+            saveAs: Boolean(task.saveAs),
+          },
         });
         task.chromeDownloadId = downloadId;
         await registerPendingBlobDownload(downloadId, blobUrl, cleanup);

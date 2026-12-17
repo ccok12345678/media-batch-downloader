@@ -1,5 +1,5 @@
 import { sanitizeFilenameWithExt, sanitizeRelativeSubdir } from './rename-engine';
-import { extFromMime } from './url-utils';
+import { extFromMime, inferMediaTypeFromExt } from './url-utils';
 import type { SeekableByteSink } from './hls/mp4-muxer';
 
 const DB_NAME = 'media-batch-fs-handles';
@@ -290,8 +290,17 @@ async function resolveDirectoryAndFilename(
   const rawFile = segments.pop() || 'media';
   const safeSubdir = sanitizeRelativeSubdir(segments.join('/'));
 
-  const hasExt = /\.[a-z0-9]{1,8}$/i.test(rawFile);
-  const filename = hasExt ? rawFile : sanitizeFilenameWithExt(rawFile, defaultExt);
+  const dotIdx = rawFile.lastIndexOf('.');
+  const candidateExt =
+    dotIdx > 0 && dotIdx < rawFile.length - 1 ? rawFile.slice(dotIdx + 1) : '';
+  const hasKnownMediaExt =
+    Boolean(candidateExt) &&
+    /^[a-z0-9]{1,8}$/i.test(candidateExt) &&
+    inferMediaTypeFromExt(candidateExt) !== null;
+  const filename =
+    hasKnownMediaExt || (!defaultExt && Boolean(candidateExt) && /^[a-z0-9]{1,8}$/i.test(candidateExt))
+      ? rawFile
+      : sanitizeFilenameWithExt(rawFile, defaultExt);
 
   let currentDir = rootHandle;
   if (safeSubdir) {

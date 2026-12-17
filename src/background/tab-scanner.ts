@@ -848,6 +848,16 @@ export async function scanTabs(options: ScanTabsOptions = {}): Promise<ScanTabsD
 
       if (options.signal?.aborted) return;
 
+      // Refresh tab metadata after extraction (covers loading tabs & SPA title hydration)
+      if (typeof chrome.tabs.get === 'function') {
+        try {
+          const latestTab = await chrome.tabs.get(tabId);
+          if (latestTab) workingTab = latestTab;
+        } catch {
+          // keep previously fetched tab metadata
+        }
+      }
+
       const resolvedUrl = workingTab.url || tabUrl;
       if (!wokeTab) {
         nextInjected[idKey] = injectSignature;
