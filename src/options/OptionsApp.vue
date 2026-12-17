@@ -344,6 +344,15 @@ async function handleImportFile(event: Event): Promise<void> {
 
               <label class="flex items-center gap-2 text-xs text-ink-secondary cursor-pointer">
                 <input
+                  v-model="settings.scanPreferences.wakeDiscardedTabs"
+                  type="checkbox"
+                  class="accent-accent"
+                />
+                <span>多分頁掃描時自動背景喚醒休眠分頁（掃描後回復休眠）</span>
+              </label>
+
+              <label class="flex items-center gap-2 text-xs text-ink-secondary cursor-pointer">
+                <input
                   v-model="settings.notificationsEnabled"
                   type="checkbox"
                   class="accent-accent"

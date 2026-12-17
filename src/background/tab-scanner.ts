@@ -21,9 +21,12 @@ import { getCapturedHlsStreamsForTab } from './hls-sniffer';
 
 export const DEFAULT_SCAN_CONCURRENCY = 6;
 export const DEFAULT_PER_DOMAIN_CONCURRENCY = 3;
+export const DEFAULT_WAKE_DISCARDED_CONCURRENCY = 2;
 export const DEFAULT_TAB_TIMEOUT_MS = 15_000;
+export const DEFAULT_WAKE_TIMEOUT_MS = 20_000;
 export const TAB_CACHE_TTL_MS = 60_000;
 const LOADING_EMPTY_RETRY_DELAY_MS = 700;
+const DEFAULT_WAKE_SETTLE_DELAY_MS = 300;
 const MAX_CACHED_TABS = 30;
 const MAX_CACHED_ITEMS_PER_TAB = 500;
 const MAX_CACHED_URL_LENGTH = 8192;
@@ -44,10 +47,14 @@ export interface ScanTabsOptions {
   includeBackgroundImages?: boolean;
   includeSvg?: boolean;
   includeIframes?: boolean;
+  wakeDiscardedTabs?: boolean;
   forceRefresh?: boolean;
   concurrency?: number;
   perDomainConcurrency?: number;
+  wakeDiscardedConcurrency?: number;
   timeoutMs?: number;
+  wakeTimeoutMs?: number;
+  wakeSettleDelayMs?: number;
   retryOnTimeout?: boolean;
   signal?: AbortSignal;
   onStart?: (info: { totalTabs: number; skippedTabs: SkippedTabInfo[] }) => void;
@@ -199,19 +206,29 @@ function interleaveTabsByDomain(tabs: chrome.tabs.Tab[]): chrome.tabs.Tab[] {
   return ordered;
 }
 
-export async function listScannableTabs(allWindows = false): Promise<ScannableTab[]> {
+export async function listScannableTabs(
+  allWindows = false,
+  wakeDiscardedTabs = false
+): Promise<ScannableTab[]> {
   const queryInfo: chrome.tabs.QueryInfo = allWindows ? {} : { currentWindow: true };
   const tabs = await chrome.tabs.query(queryInfo);
 
   const result: ScannableTab[] = [];
   for (const tab of tabs) {
     if (typeof tab.id !== 'number') continue;
-    const url = tab.url ?? '';
+    const url = tab.url || tab.pendingUrl || '';
     const discarded = Boolean(tab.discarded);
     const frozen = isTabFrozen(tab);
-    const check = discarded
-      ? { scannable: false, reason: '分頁已休眠（記憶體節省模式），請先點擊喚醒' }
-      : checkTabScannable(url);
+    const urlCheck = checkTabScannable(url);
+    const check =
+      discarded && !wakeDiscardedTabs
+        ? urlCheck.scannable
+          ? {
+              scannable: false,
+              reason: '分頁已休眠（記憶體節省模式），請先點擊喚醒或開啟「喚醒休眠」',
+            }
+          : urlCheck
+        : urlCheck;
     result.push({
       id: tab.id,
       windowId: tab.windowId,
@@ -426,6 +443,158 @@ async function executeTabExtractionOnce(params: {
   return rawItems;
 }
 
+async function wakeDiscardedTabInBackground(
+  tab: chrome.tabs.Tab,
+  timeoutMs: number,
+  settleDelayMs: number,
+  signal?: AbortSignal
+): Promise<chrome.tabs.Tab> {
+  const tabId = tab.id as number;
+  const tabUrl = tab.url || tab.pendingUrl || '';
+
+  if (signal?.aborted) {
+    return tab;
+  }
+
+  const wokenTab = await new Promise<chrome.tabs.Tab>((resolve, reject) => {
+    let settled = false;
+    let timerId: ReturnType<typeof setTimeout> | undefined;
+
+    const cleanup = (): void => {
+      if (timerId !== undefined) {
+        clearTimeout(timerId);
+        timerId = undefined;
+      }
+      chrome.tabs.onUpdated?.removeListener(handleUpdated);
+      chrome.tabs.onRemoved?.removeListener(handleRemoved);
+      signal?.removeEventListener('abort', handleAbort);
+    };
+
+    const finishResolve = (resolvedTab: chrome.tabs.Tab): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(resolvedTab);
+    };
+
+    const finishReject = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const handleUpdated = (
+      updatedTabId: number,
+      changeInfo: chrome.tabs.OnUpdatedInfo,
+      updatedTab: chrome.tabs.Tab
+    ): void => {
+      if (updatedTabId !== tabId) return;
+      if (changeInfo.status === 'complete' && !updatedTab.discarded) {
+        finishResolve(updatedTab);
+      } else if (changeInfo.discarded === false && updatedTab.status === 'complete') {
+        finishResolve(updatedTab);
+      }
+    };
+
+    const handleRemoved = (removedTabId: number): void => {
+      if (removedTabId !== tabId) return;
+      finishReject(new Error('分頁在喚醒過程中已關閉'));
+    };
+
+    const handleAbort = (): void => {
+      finishReject(new Error('掃描已取消'));
+    };
+
+    chrome.tabs.onUpdated?.addListener(handleUpdated);
+    chrome.tabs.onRemoved?.addListener(handleRemoved);
+    signal?.addEventListener('abort', handleAbort, { once: true });
+
+    if (timeoutMs > 0) {
+      const secs = Math.max(1, Math.round(timeoutMs / 1000));
+      timerId = setTimeout(() => {
+        finishReject(new ScanTimeoutError(`背景喚醒休眠分頁逾時（超過 ${secs} 秒）`));
+      }, timeoutMs);
+    }
+
+    void (async () => {
+      try {
+        let needsUrlFallback = false;
+        if (typeof chrome.tabs.reload === 'function') {
+          try {
+            await chrome.tabs.reload(tabId);
+          } catch {
+            needsUrlFallback = true;
+          }
+        } else {
+          needsUrlFallback = true;
+        }
+
+        if (settled) return;
+
+        if (typeof chrome.tabs.get === 'function') {
+          try {
+            const current = await chrome.tabs.get(tabId);
+            if (settled) return;
+            if (!current.discarded && current.status === 'complete') {
+              finishResolve(current);
+              return;
+            }
+            if (current.discarded && current.status !== 'loading') {
+              needsUrlFallback = true;
+            }
+          } catch {
+            finishReject(new Error('分頁在喚醒過程中已關閉'));
+            return;
+          }
+        }
+
+        if (needsUrlFallback) {
+          if (tabUrl && typeof chrome.tabs.update === 'function') {
+            const updated = await chrome.tabs.update(tabId, { url: tabUrl });
+            if (settled) return;
+            if (updated && !updated.discarded && updated.status === 'complete') {
+              finishResolve(updated);
+              return;
+            }
+          } else {
+            finishReject(new Error('無法在背景喚醒此休眠分頁'));
+            return;
+          }
+        }
+
+        if (!chrome.tabs.onUpdated && typeof chrome.tabs.get === 'function') {
+          const latest = await chrome.tabs.get(tabId);
+          finishResolve(latest);
+        }
+      } catch (err) {
+        finishReject(err instanceof Error ? err : new Error(String(err)));
+      }
+    })();
+  });
+
+  if (settleDelayMs > 0 && !signal?.aborted) {
+    await delay(settleDelayMs, signal);
+  }
+
+  return wokenTab;
+}
+
+async function reDiscardTabSafely(tabId: number): Promise<void> {
+  if (typeof chrome.tabs.discard !== 'function') return;
+  try {
+    if (typeof chrome.tabs.get === 'function') {
+      const current = await chrome.tabs.get(tabId);
+      if (current.active || current.discarded) {
+        return;
+      }
+    }
+    await chrome.tabs.discard(tabId);
+  } catch (err) {
+    console.warn(`[tab-scanner] Failed to re-discard tab ${tabId}:`, err);
+  }
+}
+
 async function executeTabExtractionWithResilience(params: {
   tab: chrome.tabs.Tab;
   allFrames: boolean;
@@ -433,9 +602,19 @@ async function executeTabExtractionWithResilience(params: {
   preferReuse: boolean;
   timeoutMs: number;
   retryOnTimeout: boolean;
+  retryOnEmptyAfterWake?: boolean;
   signal?: AbortSignal;
 }): Promise<ExtractedRawMedia[]> {
-  const { tab, allFrames, extractOpts, preferReuse, timeoutMs, retryOnTimeout, signal } = params;
+  const {
+    tab,
+    allFrames,
+    extractOpts,
+    preferReuse,
+    timeoutMs,
+    retryOnTimeout,
+    retryOnEmptyAfterWake,
+    signal,
+  } = params;
   const tabId = tab.id as number;
 
   try {
@@ -447,8 +626,12 @@ async function executeTabExtractionWithResilience(params: {
       timeoutMs,
     });
 
-    // If tab was still loading and returned 0 items on immediate injection, wait briefly and re-check once
-    if (rawItems.length === 0 && tab.status === 'loading' && !signal?.aborted) {
+    // If tab was still loading or just woken from sleep and returned 0 items, wait briefly and re-check once
+    if (
+      rawItems.length === 0 &&
+      (tab.status === 'loading' || retryOnEmptyAfterWake) &&
+      !signal?.aborted
+    ) {
       await delay(LOADING_EMPTY_RETRY_DELAY_MS, signal);
       if (!signal?.aborted) {
         rawItems = await executeTabExtractionOnce({
@@ -514,13 +697,24 @@ export async function scanTabs(options: ScanTabsOptions = {}): Promise<ScanTabsD
     includeSvg: options.includeSvg ?? settings.scanPreferences.includeSvg,
   };
   const includeIframes = options.includeIframes ?? settings.scanPreferences.includeIframes;
+  const wakeDiscardedTabs =
+    options.wakeDiscardedTabs ?? settings.scanPreferences.wakeDiscardedTabs;
   const forceRefresh = Boolean(options.forceRefresh);
   const concurrency = Math.max(1, Math.min(12, options.concurrency ?? DEFAULT_SCAN_CONCURRENCY));
   const perDomainConcurrency = Math.max(
     1,
     Math.min(concurrency, options.perDomainConcurrency ?? DEFAULT_PER_DOMAIN_CONCURRENCY)
   );
+  const wakeDiscardedConcurrency = Math.max(
+    1,
+    Math.min(
+      concurrency,
+      options.wakeDiscardedConcurrency ?? DEFAULT_WAKE_DISCARDED_CONCURRENCY
+    )
+  );
   const timeoutMs = options.timeoutMs ?? DEFAULT_TAB_TIMEOUT_MS;
+  const wakeTimeoutMs = options.wakeTimeoutMs ?? DEFAULT_WAKE_TIMEOUT_MS;
+  const wakeSettleDelayMs = options.wakeSettleDelayMs ?? DEFAULT_WAKE_SETTLE_DELAY_MS;
   const retryOnTimeout = options.retryOnTimeout ?? true;
   const optionsKey = `${EXTRACTOR_VERSION}:${extractOpts.includeBackgroundImages ? 1 : 0}:${extractOpts.includeSvg ? 1 : 0}:${includeIframes ? 1 : 0}`;
 
@@ -529,26 +723,27 @@ export async function scanTabs(options: ScanTabsOptions = {}): Promise<ScanTabsD
 
   for (const tab of targetTabs) {
     if (typeof tab.id !== 'number') continue;
-    if (tab.discarded) {
+    const tabUrl = tab.url || tab.pendingUrl || '';
+    const check = checkTabScannable(tabUrl);
+    if (!check.scannable) {
       skippedTabs.push({
         tabId: tab.id,
-        title: tab.title || tab.url || `Tab #${tab.id}`,
-        reason: '分頁已休眠（記憶體節省模式），請先點擊喚醒',
+        title: tab.title || tabUrl || `Tab #${tab.id}`,
+        reason: check.reason || '無法掃描此分頁',
+        retryable: false,
+      });
+      continue;
+    }
+    if (tab.discarded && !wakeDiscardedTabs) {
+      skippedTabs.push({
+        tabId: tab.id,
+        title: tab.title || tabUrl || `Tab #${tab.id}`,
+        reason: '分頁已休眠（記憶體節省模式），請先點擊喚醒或開啟「喚醒休眠」',
         retryable: true,
       });
       continue;
     }
-    const check = checkTabScannable(tab.url);
-    if (!check.scannable) {
-      skippedTabs.push({
-        tabId: tab.id,
-        title: tab.title || tab.url || `Tab #${tab.id}`,
-        reason: check.reason || '無法掃描此分頁',
-        retryable: false,
-      });
-    } else {
-      validTabs.push(tab);
-    }
+    validTabs.push(tab);
   }
 
   const totalTabs = validTabs.length;
@@ -598,10 +793,10 @@ export async function scanTabs(options: ScanTabsOptions = {}): Promise<ScanTabsD
     if (options.signal?.aborted) return;
     const tabId = tab.id as number;
     const idKey = String(tabId);
-    const tabUrl = tab.url ?? '';
+    const tabUrl = tab.url || tab.pendingUrl || '';
     const injectSignature = `${tabUrl}|${includeIframes ? '1' : '0'}`;
 
-    // Reuse background tab cache when unchanged and within TTL
+    // Reuse background tab cache when unchanged and within TTL (avoids waking discarded tabs redundantly)
     const cached = !forceRefresh && !tab.active ? sessionCache[idKey] : undefined;
     if (
       cached &&
@@ -624,24 +819,42 @@ export async function scanTabs(options: ScanTabsOptions = {}): Promise<ScanTabsD
       return;
     }
 
+    let wokeTab = false;
+    let workingTab = tab;
+
     try {
-      const preferReuse = injectedTabs[idKey] === injectSignature;
+      if (tab.discarded) {
+        wokeTab = true;
+        workingTab = await wakeDiscardedTabInBackground(
+          tab,
+          wakeTimeoutMs,
+          wakeSettleDelayMs,
+          options.signal
+        );
+        if (options.signal?.aborted) return;
+      }
+
+      const preferReuse = !wokeTab && injectedTabs[idKey] === injectSignature;
       const rawItems = await executeTabExtractionWithResilience({
-        tab,
+        tab: workingTab,
         allFrames: includeIframes,
         extractOpts,
         preferReuse,
         timeoutMs,
         retryOnTimeout,
+        retryOnEmptyAfterWake: wokeTab,
         signal: options.signal,
       });
 
       if (options.signal?.aborted) return;
 
-      nextInjected[idKey] = injectSignature;
-      injectedDirty = true;
+      const resolvedUrl = workingTab.url || tabUrl;
+      if (!wokeTab) {
+        nextInjected[idKey] = injectSignature;
+        injectedDirty = true;
+      }
 
-      if (isCacheableRawList(rawItems) && tab.status !== 'loading') {
+      if (isCacheableRawList(rawItems) && workingTab.status !== 'loading') {
         nextCache[idKey] = {
           url: tabUrl,
           optionsKey,
@@ -651,14 +864,14 @@ export async function scanTabs(options: ScanTabsOptions = {}): Promise<ScanTabsD
         cacheDirty = true;
       }
 
-      const combined = await appendCapturedHlsForTab(tabId, tabUrl, rawItems);
+      const combined = await appendCapturedHlsForTab(tabId, resolvedUrl, rawItems);
       completedTabs++;
       scannedTabIds.push(tabId);
-      const tabItems = mergeTabItemsIntoMap(mergedMap, tab, combined);
+      const tabItems = mergeTabItemsIntoMap(mergedMap, workingTab, combined);
       options.onTabResult?.({
         completedTabs,
         totalTabs,
-        tab,
+        tab: workingTab,
         tabItems,
         fromCache: false,
       });
@@ -666,12 +879,14 @@ export async function scanTabs(options: ScanTabsOptions = {}): Promise<ScanTabsD
       if (options.signal?.aborted) return;
       const message = err instanceof Error ? err.message : String(err);
       const frozenHint =
-        err instanceof ScanTimeoutError && isTabFrozen(tab)
+        err instanceof ScanTimeoutError && isTabFrozen(workingTab)
           ? '分頁已被瀏覽器凍結（節能模式），請點擊該分頁喚醒後重試'
-          : `注入掃描失敗：${message}`;
+          : wokeTab
+            ? `喚醒休眠分頁掃描失敗：${message}`
+            : `注入掃描失敗：${message}`;
       const skipped: SkippedTabInfo = {
         tabId,
-        title: tab.title || tabUrl || `Tab #${tabId}`,
+        title: workingTab.title || tabUrl || `Tab #${tabId}`,
         reason: frozenHint,
         retryable: true,
       };
@@ -682,21 +897,41 @@ export async function scanTabs(options: ScanTabsOptions = {}): Promise<ScanTabsD
         totalTabs,
         skipped,
       });
+    } finally {
+      if (wokeTab) {
+        if (idKey in nextInjected) {
+          delete nextInjected[idKey];
+          injectedDirty = true;
+        }
+        await reDiscardTabSafely(tabId);
+      }
     }
   };
 
-  // Domain-aware concurrency pool: prevents overloading a single shared renderer process
-  const pending = interleaveTabsByDomain(validTabs);
+  // Domain-aware concurrency pool: awake tabs run first while discarded tabs wake in small batches
+  const awakeTabs = validTabs.filter((t) => !t.discarded);
+  const discardedTabs = validTabs.filter((t) => Boolean(t.discarded));
+  const pending = [
+    ...interleaveTabsByDomain(awakeTabs),
+    ...interleaveTabsByDomain(discardedTabs),
+  ];
   const domainInFlight = new Map<string, number>();
+  let discardedInFlight = 0;
 
   const pickNextTab = (): chrome.tabs.Tab | null => {
     for (let i = 0; i < pending.length; i++) {
       const candidate = pending[i];
+      if (candidate.discarded && discardedInFlight >= wakeDiscardedConcurrency) {
+        continue;
+      }
       const domain = candidate.url ? extractDomain(candidate.url) : '__none__';
       const inFlightForDomain = domainInFlight.get(domain) ?? 0;
       if (inFlightForDomain < perDomainConcurrency) {
         pending.splice(i, 1);
         domainInFlight.set(domain, inFlightForDomain + 1);
+        if (candidate.discarded) {
+          discardedInFlight++;
+        }
         return candidate;
       }
     }
@@ -715,8 +950,12 @@ export async function scanTabs(options: ScanTabsOptions = {}): Promise<ScanTabsD
         if (!next) break;
         activeWorkers++;
         const domain = next.url ? extractDomain(next.url) : '__none__';
+        const wasDiscarded = Boolean(next.discarded);
         void processTab(next).finally(() => {
           domainInFlight.set(domain, Math.max(0, (domainInFlight.get(domain) ?? 1) - 1));
+          if (wasDiscarded) {
+            discardedInFlight = Math.max(0, discardedInFlight - 1);
+          }
           activeWorkers--;
           if ((pending.length === 0 || options.signal?.aborted) && activeWorkers === 0) {
             resolveAll();

@@ -116,6 +116,7 @@ export interface ScanPreferences {
   includeBackgroundImages: boolean;
   includeSvg: boolean;
   includeIframes: boolean;
+  wakeDiscardedTabs: boolean;
   defaultMinSize: number;
 }
 
@@ -179,7 +180,7 @@ export interface DownloadQueueState {
 export type ExtensionMessage =
   | {
       type: 'LIST_SCANNABLE_TABS';
-      payload?: { allWindows?: boolean };
+      payload?: { allWindows?: boolean; wakeDiscardedTabs?: boolean };
     }
   | {
       type: 'DOWNLOAD_SINGLE';
@@ -239,6 +240,7 @@ export interface ScanStreamRequest {
     includeBackgroundImages?: boolean;
     includeSvg?: boolean;
     includeIframes?: boolean;
+    wakeDiscardedTabs?: boolean;
     forceRefresh?: boolean;
   };
 }

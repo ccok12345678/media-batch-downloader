@@ -1,6 +1,6 @@
 # Chrome Web Store Listing — Media Batch Downloader
 
-> Last Updated: 2026-12-06
+> Last Updated: 2026-12-17
 
 ## Store Listing
 
@@ -14,7 +14,7 @@ Media Batch Downloader
 Media Batch Downloader 讓你從目前分頁或多個已開啟的瀏覽器分頁中，一次整理、篩選、重新命名並批次下載所有圖片與影片，無須逐一右鍵另存。
 
 主要功能：
-單分頁與多分頁掃描 — 自由選擇僅掃描目前分頁，或同時勾選多個分頁並自動去除重複資源，跳過系統保護頁面。
+單分頁與多分頁掃描 — 自由選擇僅掃描目前分頁，或同時勾選多個分頁並自動去除重複資源，跳過系統保護頁面；亦支援在多分頁模式中自動於背景喚醒休眠中的分頁進行掃描，完成後自動回復休眠以節省記憶體。
 智慧媒體探測 — 自動找出高解析度圖片、延遲載入圖片、頁面背景圖、影片與影片封面，自動偵測網頁播放的 HLS 與 MPEG-DASH 串流影片並支援選擇畫質、本機無損合併為標準 MP4 下載。
 多維度即時篩選 — 依媒體類型（圖片／影片）、檔案格式（JPG、PNG、WEBP、MP4 等）、來源分頁、網址／網域、檔名關鍵字或正規表達式與最小尺寸快速篩選，並可儲存常用篩選預設集。
 批次重新命名與即時預覽 — 支援套用命名規則（原檔名、補零流水號、分頁標題、網域、日期、解析度）、尋找取代、前綴／後綴與大小寫轉換，下載前提供對照預覽與單筆手動微調，自動清理非法字元並防止撞名。
@@ -182,6 +182,7 @@ pnpm package
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
+| 0.1.0 | 2026-12-17 | Added optional multi-tab background waking for sleeping tabs with automatic re-sleep after scanning to preserve memory. | Draft |
 | 0.1.0 | 2026-12-06 | Added MPEG-DASH (`.mpd`) streaming video detection, quality selection, and local MP4 remuxing alongside HLS (`.m3u8`) support. | Draft |
 | 0.1.0 | 2026-12-03 | Initial release: single/multi-tab media scanner, multi-dimensional filter engine with presets, batch rename engine with live preview & manual override, per-batch subfolder override & local folder mode, concurrent download queue with progress/speed/ETA tracking, anti-hotlink tab-context retry fallback, and JSON settings import/export. | Draft |
 

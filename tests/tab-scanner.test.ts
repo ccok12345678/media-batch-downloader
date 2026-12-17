@@ -344,4 +344,283 @@ describe('tab-scanner multi-tab performance optimizations', () => {
     expect(executeScriptMock).toHaveBeenCalledTimes(1);
     expect(executeScriptMock.mock.calls[0][0].files).toEqual(['content/media-extractor.js']);
   });
+
+  it('wakes discarded tabs in background, caps wake concurrency, and auto re-discards after scanning', async () => {
+    const updatedListeners = new Set<
+      (tabId: number, changeInfo: chrome.tabs.OnUpdatedInfo, tab: chrome.tabs.Tab) => void
+    >();
+    const removedListeners = new Set<(tabId: number) => void>();
+
+    const tabStates = new Map<number, chrome.tabs.Tab>([
+      [
+        1,
+        {
+          id: 1,
+          windowId: 1,
+          title: 'Active',
+          url: 'https://a.example.com',
+          active: true,
+          discarded: false,
+          status: 'complete',
+        } as chrome.tabs.Tab,
+      ],
+      [
+        2,
+        {
+          id: 2,
+          windowId: 1,
+          title: 'Sleeping 1',
+          url: 'https://b.example.com',
+          active: false,
+          discarded: true,
+          status: 'unloaded',
+        } as chrome.tabs.Tab,
+      ],
+      [
+        3,
+        {
+          id: 3,
+          windowId: 1,
+          title: 'Sleeping 2',
+          url: 'https://c.example.com',
+          active: false,
+          discarded: true,
+          status: 'unloaded',
+        } as chrome.tabs.Tab,
+      ],
+      [
+        4,
+        {
+          id: 4,
+          windowId: 1,
+          title: 'Sleeping System',
+          url: 'chrome://settings',
+          active: false,
+          discarded: true,
+          status: 'unloaded',
+        } as chrome.tabs.Tab,
+      ],
+    ]);
+
+    let awakeDiscardedInFlight = 0;
+    let peakAwakeDiscarded = 0;
+
+    const reloadMock = vi.fn(async (tabId: number) => {
+      const current = tabStates.get(tabId);
+      if (!current) return;
+      awakeDiscardedInFlight++;
+      peakAwakeDiscarded = Math.max(peakAwakeDiscarded, awakeDiscardedInFlight);
+      const loadingTab = { ...current, discarded: false, status: 'loading' } as chrome.tabs.Tab;
+      tabStates.set(tabId, loadingTab);
+      setTimeout(() => {
+        const doneTab = { ...loadingTab, status: 'complete' } as chrome.tabs.Tab;
+        tabStates.set(tabId, doneTab);
+        for (const fn of updatedListeners) {
+          fn(tabId, { status: 'complete' }, doneTab);
+        }
+      }, 15);
+    });
+
+    const discardMock = vi.fn(async (tabId: number) => {
+      const current = tabStates.get(tabId);
+      if (current) {
+        tabStates.set(tabId, { ...current, discarded: true } as chrome.tabs.Tab);
+      }
+      awakeDiscardedInFlight = Math.max(0, awakeDiscardedInFlight - 1);
+    });
+
+    const getMock = vi.fn(async (tabId: number) => {
+      const found = tabStates.get(tabId);
+      if (!found) throw new Error('No tab');
+      return found;
+    });
+
+    const updateMock = vi.fn();
+
+    queryMock.mockImplementation(async () => Array.from(tabStates.values()));
+
+    vi.stubGlobal('chrome', {
+      storage: {
+        sync: syncStorage,
+        local: localStorageMock,
+        session: sessionStorageMock,
+      },
+      tabs: {
+        query: queryMock,
+        get: getMock,
+        reload: reloadMock,
+        update: updateMock,
+        discard: discardMock,
+        onUpdated: {
+          addListener: vi.fn((fn) => updatedListeners.add(fn)),
+          removeListener: vi.fn((fn) => updatedListeners.delete(fn)),
+        },
+        onRemoved: {
+          addListener: vi.fn((fn) => removedListeners.add(fn)),
+          removeListener: vi.fn((fn) => removedListeners.delete(fn)),
+        },
+      },
+      scripting: {
+        executeScript: executeScriptMock,
+      },
+    });
+
+    executeScriptMock.mockImplementation(async (req: { target: { tabId: number } }) => [
+      {
+        result: [
+          {
+            url: `https://cdn.example.com/woken-${req.target.tabId}.jpg`,
+            type: 'image',
+            normalized: true,
+          },
+        ],
+      },
+    ]);
+
+    // When wakeDiscardedTabs is enabled, valid discarded tabs become scannable, system tabs stay unscannable
+    const listed = await listScannableTabs(false, true);
+    expect(listed.find((t) => t.id === 2)?.scannable).toBe(true);
+    expect(listed.find((t) => t.id === 3)?.scannable).toBe(true);
+    expect(listed.find((t) => t.id === 4)?.scannable).toBe(false);
+
+    const result = await scanTabs({
+      tabIds: [1, 2, 3, 4],
+      wakeDiscardedTabs: true,
+      concurrency: 6,
+      wakeDiscardedConcurrency: 1,
+      wakeSettleDelayMs: 0,
+    });
+
+    expect(result.scannedTabIds.sort()).toEqual([1, 2, 3]);
+    expect(result.skippedTabs).toHaveLength(1);
+    expect(result.skippedTabs[0].tabId).toBe(4);
+    expect(result.items).toHaveLength(3);
+
+    // Only discarded tabs (2 & 3) were reloaded and re-discarded, never activated via update({ active: true })
+    expect(reloadMock).toHaveBeenCalledTimes(2);
+    expect(updateMock).not.toHaveBeenCalled();
+    expect(discardMock).toHaveBeenCalledTimes(2);
+    expect(discardMock).toHaveBeenCalledWith(2);
+    expect(discardMock).toHaveBeenCalledWith(3);
+    expect(peakAwakeDiscarded).toBe(1);
+    expect(tabStates.get(2)?.discarded).toBe(true);
+    expect(tabStates.get(3)?.discarded).toBe(true);
+    expect(updatedListeners.size).toBe(0);
+    expect(removedListeners.size).toBe(0);
+  });
+
+  it('skips re-discard if user activates a woken tab mid-scan and still re-discards on extraction error', async () => {
+    const updatedListeners = new Set<
+      (tabId: number, changeInfo: chrome.tabs.OnUpdatedInfo, tab: chrome.tabs.Tab) => void
+    >();
+
+    const tabStates = new Map<number, chrome.tabs.Tab>([
+      [
+        10,
+        {
+          id: 10,
+          windowId: 1,
+          title: 'Activated Mid-Scan',
+          url: 'https://user-clicked.example.com',
+          active: false,
+          discarded: true,
+          status: 'unloaded',
+        } as chrome.tabs.Tab,
+      ],
+      [
+        11,
+        {
+          id: 11,
+          windowId: 1,
+          title: 'Fails Extract',
+          url: 'https://broken.example.com',
+          active: false,
+          discarded: true,
+          status: 'unloaded',
+        } as chrome.tabs.Tab,
+      ],
+    ]);
+
+    // Simulate reload failing for tab 11 so tabs.update({ url }) fallback is exercised
+    const reloadMock = vi.fn(async (tabId: number) => {
+      if (tabId === 11) {
+        throw new Error('Cannot reload discarded tab');
+      }
+      const next = { ...tabStates.get(tabId)!, discarded: false, status: 'complete' } as chrome.tabs.Tab;
+      tabStates.set(tabId, next);
+    });
+
+    const updateMock = vi.fn(async (tabId: number, props: chrome.tabs.UpdateProperties) => {
+      const next = {
+        ...tabStates.get(tabId)!,
+        url: props.url ?? tabStates.get(tabId)!.url,
+        discarded: false,
+        status: 'complete',
+      } as chrome.tabs.Tab;
+      tabStates.set(tabId, next);
+      return next;
+    });
+
+    const discardMock = vi.fn(async (tabId: number) => {
+      const current = tabStates.get(tabId);
+      if (current) {
+        tabStates.set(tabId, { ...current, discarded: true } as chrome.tabs.Tab);
+      }
+    });
+
+    const getMock = vi.fn(async (tabId: number) => tabStates.get(tabId)!);
+    queryMock.mockImplementation(async () => Array.from(tabStates.values()));
+
+    vi.stubGlobal('chrome', {
+      storage: {
+        sync: syncStorage,
+        local: localStorageMock,
+        session: sessionStorageMock,
+      },
+      tabs: {
+        query: queryMock,
+        get: getMock,
+        reload: reloadMock,
+        update: updateMock,
+        discard: discardMock,
+        onUpdated: {
+          addListener: vi.fn((fn) => updatedListeners.add(fn)),
+          removeListener: vi.fn((fn) => updatedListeners.delete(fn)),
+        },
+        onRemoved: {
+          addListener: vi.fn(),
+          removeListener: vi.fn(),
+        },
+      },
+      scripting: {
+        executeScript: executeScriptMock,
+      },
+    });
+
+    executeScriptMock.mockImplementation(async (req: { target: { tabId: number } }) => {
+      if (req.target.tabId === 10) {
+        // User switches to tab 10 while extraction is running
+        tabStates.set(10, { ...tabStates.get(10)!, active: true } as chrome.tabs.Tab);
+        return [{ result: [{ url: 'https://user-clicked.example.com/a.jpg', type: 'image', normalized: true }] }];
+      }
+      throw new Error('Inject blocked');
+    });
+
+    const result = await scanTabs({
+      tabIds: [10, 11],
+      wakeDiscardedTabs: true,
+      wakeSettleDelayMs: 0,
+    });
+
+    expect(result.scannedTabIds).toEqual([10]);
+    expect(result.skippedTabs).toHaveLength(1);
+    expect(result.skippedTabs[0].tabId).toBe(11);
+    // Fallback URL update was used for tab 11
+    expect(updateMock).toHaveBeenCalledWith(11, { url: 'https://broken.example.com' });
+    // Tab 10 became active -> NOT re-discarded; Tab 11 failed extraction -> still re-discarded
+    expect(discardMock).toHaveBeenCalledTimes(1);
+    expect(discardMock).toHaveBeenCalledWith(11);
+    expect(tabStates.get(10)?.discarded).toBe(false);
+    expect(tabStates.get(11)?.discarded).toBe(true);
+  });
 });

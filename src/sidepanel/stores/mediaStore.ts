@@ -84,6 +84,7 @@ export const useMediaStore = defineStore('media', () => {
   }>({ completed: 0, total: 0 });
   const includeBackgroundImages = ref(DEFAULT_USER_SETTINGS.scanPreferences.includeBackgroundImages);
   const includeIframes = ref(DEFAULT_USER_SETTINGS.scanPreferences.includeIframes);
+  const wakeDiscardedTabs = ref(DEFAULT_USER_SETTINGS.scanPreferences.wakeDiscardedTabs);
   let activeScanPort: chrome.runtime.Port | null = null;
 
   const filter = ref<FilterConfig>(createDefaultFilterConfig());
@@ -309,6 +310,7 @@ export const useMediaStore = defineStore('media', () => {
     }
     includeBackgroundImages.value = settings.scanPreferences.includeBackgroundImages;
     includeIframes.value = settings.scanPreferences.includeIframes;
+    wakeDiscardedTabs.value = settings.scanPreferences.wakeDiscardedTabs;
   }
 
   async function saveCurrentAsPreset(name: string): Promise<void> {
@@ -380,7 +382,10 @@ export const useMediaStore = defineStore('media', () => {
     try {
       const list = await sendRuntimeMessage<ScannableTab[]>({
         type: 'LIST_SCANNABLE_TABS',
-        payload: { allWindows: includeAllWindows },
+        payload: {
+          allWindows: includeAllWindows,
+          wakeDiscardedTabs: wakeDiscardedTabs.value,
+        },
       });
       tabs.value = list;
 
@@ -395,6 +400,11 @@ export const useMediaStore = defineStore('media', () => {
     } catch (err) {
       console.error('[mediaStore] Failed to list tabs:', err);
     }
+  }
+
+  async function setWakeDiscardedTabs(enabled: boolean): Promise<void> {
+    wakeDiscardedTabs.value = enabled;
+    await refreshTabs(allWindows.value);
   }
 
   function toggleSelectedTab(tabId: number): void {
@@ -624,6 +634,7 @@ export const useMediaStore = defineStore('media', () => {
         tabIds: tabIdsToScan,
         includeBackgroundImages: includeBackgroundImages.value,
         includeIframes: includeIframes.value,
+        wakeDiscardedTabs: wakeDiscardedTabs.value,
         forceRefresh: Boolean(opts?.forceRefresh),
       };
 
@@ -1143,6 +1154,7 @@ export const useMediaStore = defineStore('media', () => {
     scanProgress,
     includeBackgroundImages,
     includeIframes,
+    wakeDiscardedTabs,
     filter,
     viewMode,
     selectedMediaIds,
@@ -1184,6 +1196,7 @@ export const useMediaStore = defineStore('media', () => {
     clearManualOverrides,
     loadCachedScan,
     refreshTabs,
+    setWakeDiscardedTabs,
     toggleSelectedTab,
     selectAllScannableTabs,
     clearSelectedTabs,

@@ -105,6 +105,10 @@ export function parseSettingsBundle(jsonText: string): {
         typeof rawSettings.scanPreferences?.includeIframes === 'boolean'
           ? rawSettings.scanPreferences.includeIframes
           : DEFAULT_USER_SETTINGS.scanPreferences.includeIframes,
+      wakeDiscardedTabs:
+        typeof rawSettings.scanPreferences?.wakeDiscardedTabs === 'boolean'
+          ? rawSettings.scanPreferences.wakeDiscardedTabs
+          : DEFAULT_USER_SETTINGS.scanPreferences.wakeDiscardedTabs,
       defaultMinSize:
         typeof rawSettings.scanPreferences?.defaultMinSize === 'number' &&
         rawSettings.scanPreferences.defaultMinSize >= 0

@@ -142,6 +142,7 @@ chrome.runtime.onConnect.addListener((port) => {
           includeBackgroundImages: msg.payload?.includeBackgroundImages,
           includeSvg: msg.payload?.includeSvg,
           includeIframes: msg.payload?.includeIframes,
+          wakeDiscardedTabs: msg.payload?.wakeDiscardedTabs,
           forceRefresh: msg.payload?.forceRefresh,
           signal: controller.signal,
           onStart: ({ totalTabs, skippedTabs }) => {
@@ -196,7 +197,10 @@ void configureSidePanelBehavior();
 async function handleMessage(message: ExtensionMessage): Promise<MessageResponse> {
   switch (message.type) {
     case 'LIST_SCANNABLE_TABS': {
-      const tabs = await listScannableTabs(Boolean(message.payload?.allWindows));
+      const tabs = await listScannableTabs(
+        Boolean(message.payload?.allWindows),
+        Boolean(message.payload?.wakeDiscardedTabs)
+      );
       return { ok: true, data: tabs };
     }
 

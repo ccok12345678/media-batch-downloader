@@ -226,9 +226,9 @@ async function handleScan(forceRefresh = false): Promise<void> {
 
       <!-- Quick Scan Speed Options -->
       <div
-        class="flex items-center justify-between gap-2 pt-1 pb-0.5 border-t border-line-subtle/60 text-[11px] text-ink-secondary"
+        class="flex flex-wrap items-center justify-between gap-2 pt-1 pb-0.5 border-t border-line-subtle/60 text-[11px] text-ink-secondary"
       >
-        <div class="flex items-center gap-3">
+        <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
           <label class="flex items-center gap-1 cursor-pointer">
             <input
               v-model="mediaStore.includeBackgroundImages"
@@ -244,6 +244,20 @@ async function handleScan(forceRefresh = false): Promise<void> {
               class="w-3 h-3 accent-accent cursor-pointer"
             />
             <span>含 iframe</span>
+          </label>
+          <label
+            class="flex items-center gap-1 cursor-pointer"
+            title="允許勾選節能休眠分頁；掃描時於背景自動喚醒，完成後自動回復休眠"
+          >
+            <input
+              type="checkbox"
+              class="w-3 h-3 accent-accent cursor-pointer"
+              :checked="mediaStore.wakeDiscardedTabs"
+              @change="
+                mediaStore.setWakeDiscardedTabs(($event.target as HTMLInputElement).checked)
+              "
+            />
+            <span>喚醒休眠</span>
           </label>
         </div>
         <button
@@ -311,6 +325,9 @@ async function handleScan(forceRefresh = false): Promise<void> {
             </div>
             <p v-if="tab.scannable" class="text-[11px] font-mono text-ink-muted truncate mt-0.5">
               {{ tab.domain }}
+              <span v-if="tab.discarded" class="font-sans text-warn/90">
+                · 背景喚醒後回復休眠
+              </span>
             </p>
             <p v-else class="text-[11px] text-warn truncate mt-0.5">
               {{ tab.unscannableReason }}

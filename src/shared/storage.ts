@@ -28,6 +28,7 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
     includeBackgroundImages: true,
     includeSvg: false,
     includeIframes: false,
+    wakeDiscardedTabs: false,
     defaultMinSize: 0,
   },
   notificationsEnabled: true,
